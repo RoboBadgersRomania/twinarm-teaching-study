@@ -15,7 +15,6 @@ a positive difference means the master did better on time, corrections and workl
 Who is in: no pilot (X..), novices only, both conditions present and not excluded (the excluded are counted).
 """
 import argparse
-import math
 import os
 
 import numpy as np
@@ -61,19 +60,14 @@ def paired(j, m, rng):
     return out
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--study", default=os.path.join(common.ROOT, "data", "study"))
-    ap.add_argument("--delta", type=float, help="non-inferiority margin for e_place, mm (fixed after the pilot)")
-    ap.add_argument("--results")
-    a = ap.parse_args()
-    cp = common.find(a.study, "conditions.csv")
-    pp = common.find(a.study, "participants.csv")
+def load_pairs(folder):
+    """The participants the analysis keeps, each as {"J": conditions row, "M": conditions row}; the exclusions; and
+    whether the inputs are synthetic. Used by the tests here and by the figures, so both see the same people."""
+    cp = common.find(folder, "conditions.csv")
+    pp = common.find(folder, "participants.csv")
     if not cp:
-        raise SystemExit("no conditions.csv in " + a.study)
+        raise SystemExit("no conditions.csv in " + folder)
     syn = common.synthetic_of(cp + pp)
-    res = a.results or common.default_dirs(syn)["results"]
-    rng = np.random.default_rng(SEED)
     conds = common.read_csv(cp[0])
     parts = {r["code"]: r for r in common.read_csv(pp[0])} if pp else {}
 
@@ -95,7 +89,19 @@ def main():
             out["excluded"]["condition_excluded_or_missing"].append(code)
             continue
         pairs.append(cs)
-    out["n_pairs"] = len(pairs)
+    return pairs, out["excluded"], syn
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--study", default=os.path.join(common.ROOT, "data", "study"))
+    ap.add_argument("--delta", type=float, help="non-inferiority margin for e_place, mm (fixed after the pilot)")
+    ap.add_argument("--results")
+    a = ap.parse_args()
+    pairs, excluded, syn = load_pairs(a.study)
+    res = a.results or common.default_dirs(syn)["results"]
+    rng = np.random.default_rng(SEED)
+    out = {"excluded": excluded, "n_pairs": len(pairs)}
     col = lambda c, k: np.array([common.num(p[c][k]) for p in pairs])
 
     def complete(k):

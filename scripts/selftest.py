@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -31,6 +32,94 @@ def check(name, ok, info=""):
     print("%-4s %s %s" % ("ok" if ok else "FAIL", name, info))
     if not ok:
         FAILS.append(name)
+
+
+FIXTURE = r"""\documentclass[conference,a4paper]{IEEEtran}
+\usepackage{graphicx}
+\begin{document}
+\title{Test document for check\_paper}
+\author{\IEEEauthorblockN{A. Tester}\IEEEauthorblockA{tester@example.org}}
+\maketitle
+\begin{abstract}
+ABSTRACT
+\end{abstract}
+\section{Introduction}
+\subsection{Context}
+A sentence that cites the test entry \cite{fixtureA}.
+\subsection{Motivation}
+BODY
+\subsection{Objectives and Research Question}
+A sentence.
+\section{Existing Theories and Previous Work}
+\subsection{Identified Research Gaps}
+A sentence.
+\section{The System}
+A sentence.
+\section{Methodology}
+No generative AI tool wrote or edited this test text.
+\section{Findings}
+\begin{figure}[t]\centering\includegraphics[width=\columnwidth]{figs/FIG}\caption{A test figure.}\end{figure}
+\section{Discussion}
+\subsection{Answering the Research Question}
+A sentence.
+\subsection{Match and Contribution}
+A sentence.
+\section{Conclusion}
+\subsection{Limitations}
+A sentence.
+\subsection{Contribution}
+A sentence.
+\subsection{Future Work}
+A sentence.
+\bibliographystyle{IEEEtran}
+\bibliography{refs}
+\end{document}
+"""
+FIXTURE_BIB = "@misc{fixtureA, author = {A. Tester}, title = {A test entry}, year = {2023}}\n"
+
+
+def paper_fixtures(d, figs):
+    """A clean test document must pass check_paper; one with a fault of every kind must fail on each of them."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import style
+    style.apply()
+    cases = {
+        "clean": dict(abstract="A short abstract in plain words.", body="A sentence.", fig="plain.pdf", bib=""),
+        "faulty": dict(abstract="The error fell by $40\\%$ to 2 mm.",
+                       body="This was not yet tested; the colour of the board changed the pupil response. "
+                            "See C:/Users/someone/paper/x.pdf.",
+                       fig="SYNTHETIC_fig_system.pdf",
+                       bib="@misc{oldB, author = {B. Old}, title = {An old entry}, year = {2019}}\n"),
+    }
+    expect = {"clean": [], "faulty": ["is from 2019", "never cited", "formulas or symbols", "promise phrasing",
+                                      "British spelling", "Nagoya", "synthetic file in the paper folder",
+                                      "PDF text says 'synthetic'", "local path"]}
+    for name, c in cases.items():
+        paper = Path(d) / ("paper_" + name)
+        (paper / "figs").mkdir(parents=True)
+        if c["fig"] == "plain.pdf":
+            fig, ax = plt.subplots(figsize=(style.COLUMN_IN, 1.2))
+            ax.plot([0, 1, 2], [0, 1, 0.5], color=style.BLUE)
+            ax.set_xlabel("x")
+            style.save(fig, "plain.pdf", False, "selftest.py", str(paper / "figs"))
+        else:
+            shutil.copy2(os.path.join(figs, c["fig"]), paper / "figs" / c["fig"])
+        tex = FIXTURE.replace("ABSTRACT", c["abstract"]).replace("BODY", c["body"]).replace("FIG", c["fig"])
+        (paper / "main.tex").write_text(tex, encoding="utf-8")
+        (paper / "refs.bib").write_text(FIXTURE_BIB + c["bib"], encoding="utf-8")
+        subprocess.run(["latexmk", "-pdf", "-interaction=nonstopmode", "main.tex"], cwd=paper, capture_output=True)
+        r = subprocess.run([sys.executable, os.path.join(HERE, "check_paper.py"), "--paper", str(paper)],
+                           capture_output=True, text=True, cwd=HERE)
+        fails = [ln for ln in r.stdout.splitlines() if ln.startswith("FAIL")]
+        if name == "clean":
+            check("S8 a clean document passes check_paper", r.returncode == 0 and not fails,
+                  "; ".join(fails) if fails else "")
+        else:
+            missed = [e for e in expect[name] if not any(e in f for f in fails)]
+            check("S8 check_paper finds every planted fault", r.returncode == 1 and not missed,
+                  "missed: %s" % missed if missed else "(%d failures)" % len(fails))
 
 
 def main():
@@ -112,6 +201,25 @@ def main():
                                                             for x in r["E2_mpc_tracking"]))
         sc = r["supply_check"]
         check("S5 supply check sees the supply reading high", sc["mean_diff_A"] > 0)
+
+        # S7: the figures from the synthetic tables, into the temporary folder
+        figs = p("figs")
+        run("fig_study.py", "--study", p("study"), "--figs", figs)
+        run("fig_system.py", "--system", p("system"), "--results", res, "--figs", figs)
+        made = sorted(os.listdir(figs))
+        check("S7 three figures, all named SYNTHETIC_", made == ["SYNTHETIC_fig_learning.pdf",
+                                                                  "SYNTHETIC_fig_study_pairs.pdf",
+                                                                  "SYNTHETIC_fig_system.pdf"], str(made))
+        if shutil.which("pdffonts"):
+            import check_paper
+            bad = [f for m_ in made for f in check_paper.fonts(Path(figs) / m_) if f[1] == "Type 3" or f[2] != "yes"]
+            check("S7 fonts embedded, no Type 3", not bad, str(bad) if bad else "")
+
+        # S8: check_paper on a small test document, clean and with every kind of fault
+        if shutil.which("latexmk") and shutil.which("pdftotext"):
+            paper_fixtures(d, figs)
+        else:
+            print("skip S8 (no latexmk or pdftotext)")
     finally:
         if a.keep:
             print("kept:", d)
