@@ -1,0 +1,35 @@
+# Local only: paper sources, notes and assistant files
+paper/
+notes/
+*.local.md
+CLAUDE.md
+
+# Anything that could identify participants stays outside the repository
+private/
+*.key
+
+# Raw video (latency measurements) is kept outside git
+*.mp4
+*.mov
+
+# Build outputs and Python caches
+dist/
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Editors and OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# The app's local files: settings, step tests, tuning sessions, session and study logs (participant data)
+system/app/settings.json
+system/app/step_tests/
+system/app/sessions/
+system/app/logs/
+
+# Claude Code local settings
+.claude/settings.local.json
