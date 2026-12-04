@@ -82,6 +82,8 @@ DEFAULTS = {
     "window": 20,                               # graph history, s
     "mirror": 0,                                # 1 = arm faces left, as in the photo
     "study_limit": 480,                         # s of active time a study trial may take (fixed at the pilot)
+    "jog_mm_s": 100,                            # Study tab jog in coordinates: tip mm/s at 100 % (fixed at the pilot)
+    "jog_tool_dps": 60,                         # Study tab jog in coordinates: tool deg/s at 100 % (fixed at the pilot)
 }
 ROWS = [  # label, key[, step, min, max]; no step = toggle, key None = section title
     ("Arm geometry", None),
@@ -107,6 +109,8 @@ ROWS = [  # label, key[, step, min, max]; no step = toggle, key None = section t
     ("Graph window (s)", "window", 5, 5, 120), ("Mirror view (arm faces left)", "mirror"),
     ("Study", None),
     ("Trial time limit (s)", "study_limit", 30, 60, 1800),
+    ("Jog, coordinates: tip speed at 100 % (mm/s)", "jog_mm_s", 10, 10, 400),
+    ("Jog, coordinates: tool speed at 100 % (°/s)", "jog_tool_dps", 5, 5, 180),
 ]
 GAIN_NAMES = ("Position Kp", "Position Ki", "Velocity Kp", "Velocity Ki")  # tune.py's gain index order
 CALIBRATION = {"zero1", "zero2", "zero3", "sign1", "sign2", "sign3", "sign4", "sign_t", "sign_g", "sign_pr"}
@@ -326,6 +330,7 @@ class App:
         self.study = study.Study(os.path.join(HERE, "logs", "study"), self.log_clock, self.link.mark)
         self.test_run = None            # a study test in progress: phase, program, pose before it, timing
         self.stop_armed = 0.0           # first F9 while teaching: a second one stops the trial
+        self.jog_mode = "joints"        # Study tab jog: "joints" or "coords" (Tab switches)
         self.running = True
         if host:
             self.connect()
@@ -489,7 +494,10 @@ class App:
             self.set_control(False, "Telemetry lost: control OFF, the arm holds its last target")
             return
         fol = self.following()
-        if self.focus is None and self.link.ser is None:  # over the radio the master drives, not the keys
+        if self.focus is None and self.link.ser is None and self.tab == 4:  # Study tab: only the pendant's keys
+            if not fol:
+                self.pendant(pygame.key.get_pressed(), dt)
+        elif self.focus is None and self.link.ser is None:  # over the radio the master drives, not the keys
             k = pygame.key.get_pressed()
             tl = self.cfg["turret_limit"]
             pct = self.cfg["speed"] / 100
@@ -553,6 +561,70 @@ class App:
         targets["t"] = self.cfg["sign_t"] * self.turret
         targets["p"] = self.grip_from(self.grip)
         return targets
+
+    def pendant(self, k, dt):
+        """Teach-pendant jog on the Study tab, an axis moving while its key is held (k: pygame.key.get_pressed()).
+        Joints: Q/A turret, W/S shoulder, E/D elbow, R/F wrist pitch. Coordinates, in the arm's plane through the IK:
+        Left/Right turret, Up/Down reach, PgUp/PgDn height, Home/End tool angle; a step the IK cannot make exactly
+        (out of reach, a joint limit, the table) is not made, so a key never moves another axis. Both: T/G wrist roll,
+        Y/H gripper close/open, Shift = fine (x 0.25). Joints run at their speed limit (Speed %), so the target never
+        runs ahead of the motor."""
+        fine = 0.25 if k[pygame.K_LSHIFT] or k[pygame.K_RSHIFT] else 1.0
+        pct, tl, lim = self.cfg["speed"] / 100, self.cfg["turret_limit"], self.cfg["limit"]
+        floor = 15 - self.cfg["table"]
+        axis = lambda plus, minus: k[plus] - k[minus]
+        joints = self.jog_mode == "joints"
+        turret = axis(pygame.K_q, pygame.K_a) if joints else axis(pygame.K_LEFT, pygame.K_RIGHT)
+        if turret:
+            self.turret = clamp(self.turret + turret * self.cfg["turret_rate"] * pct * fine * dt, -tl, tl)
+        if joints:
+            g = list(self.g)
+            for i, (plus, minus) in enumerate(((pygame.K_w, pygame.K_s), (pygame.K_e, pygame.K_d),
+                                               (pygame.K_r, pygame.K_f))):
+                d = axis(plus, minus)
+                if d:
+                    z = self.zero()[i]
+                    g[i] = z + clamp(g[i] + d * self.rpm(JOINTS[i][1]) * 6 * fine * dt - z, -lim, lim)
+            if g != self.g and min(p[1] for p in fk(g, self.lengths())[1:]) >= floor:  # not into the table
+                self.g, self.tool = g, sum(g)
+        else:
+            reach, height = axis(pygame.K_UP, pygame.K_DOWN), axis(pygame.K_PAGEUP, pygame.K_PAGEDOWN)
+            turn = axis(pygame.K_HOME, pygame.K_END)
+            if reach or height or turn:
+                v = self.cfg["jog_mm_s"] * pct * fine * dt
+                self.jog_ik(reach * v, height * v, turn * self.cfg["jog_tool_dps"] * pct * fine * dt, dt)
+        roll = axis(pygame.K_t, pygame.K_g)
+        if roll:  # the target leads the real roll by 15 deg at most, as with Q/E on the Manual tab
+            real = self.cfg["sign4"] * self.link.motors[JOINTS[3][1]].deg
+            self.roll = clamp(clamp(self.roll + roll * self.cfg["roll_dps"] * fine * dt, real - 15, real + 15),
+                              -lim, lim)
+        grip = axis(pygame.K_h, pygame.K_y)  # H opens, Y closes (to grip_close)
+        if grip:
+            self.grip = clamp(self.grip + grip * self.cfg["grip_rate"] * fine * dt,
+                              min(self.grip, self.cfg["grip_close"]), 100)
+
+    def jog_ik(self, dx, dy, dtool, dt):
+        """One coordinate jog step: the tip by (dx, dy) mm and the tool by dtool deg, made exactly or not at all;
+        a step that needs a joint faster than its speed limit is shortened to fit."""
+        lim, floor = self.cfg["limit"], 15 - self.cfg["table"]
+        limits = [(z - lim, z + lim) for z in self.zero()]
+        tip = fk(self.g, self.lengths())[-1]
+        for _ in range(2):  # the step, then once more shortened if a joint would outrun its speed limit
+            g, exact = ik((tip[0] + dx, tip[1] + dy), wrap(self.tool + dtool), self.lengths(), limits, self.g)
+            if not exact or min(p[1] for p in fk(g, self.lengths())[1:]) < floor:
+                return
+            over = max(abs(a - b) / (self.rpm(JOINTS[i][1]) * 6 * dt) for i, (a, b) in enumerate(zip(g, self.g)))
+            if over <= 1.0:
+                self.g, self.tool = g, wrap(self.tool + dtool)
+                return
+            dx, dy, dtool = dx / over, dy / over, dtool / over
+
+    def toggle_jog(self):
+        self.jog_mode = "coords" if self.jog_mode == "joints" else "joints"
+        self.link.mark("jog", mode=self.jog_mode)
+        if self.study.state in study.RUNNING:
+            self.study.event("jog_mode", self.jog_mode)
+        self.toast("Jog: %s" % ("joints" if self.jog_mode == "joints" else "coordinates (tip in the arm's plane)"))
 
     def connect(self):
         host, port = self.fields["host"].strip(), self.fields["port"].strip()
@@ -1160,6 +1232,8 @@ class App:
                 if self.focus == "speed":
                     self.fields["speed"] = str(self.cfg["speed"])  # Esc drops the edit
                 self.focus = None
+        elif self.tab == 4 and k == pygame.K_TAB:
+            self.toggle_jog()
         elif self.tab == 4 and k in STUDY_KEYS:
             getattr(self, STUDY_KEYS[k])()
         elif k == pygame.K_i and self.study.state not in study.RUNNING:  # no idle move in the middle of a trial
@@ -1918,7 +1992,8 @@ class App:
     def draw_study(self, surf, c):
         s = self.study
         text(surf, "Study", (c.x + 18, c.y + 12), 20, BEIGE, True)
-        text(surf, "Participant (pedal): F1 save point  ·  F2 delete last  ·  F3 test        Experimenter: F5 start  ·  "
+        text(surf, "Participant (pedal): F1 save point  ·  F2 delete last  ·  F3 test  ·  jog keys below        "
+             "Experimenter: F5 start  ·  "
              "F6 pause  ·  F7 resume  ·  F8 success  ·  F9 fail (twice while teaching: stop the trial)",
              (c.x + 18, c.y + 40), 12, MUTED)
         left = pygame.Rect(c.x + 16, c.y + 64, min(600, c.w // 2), c.h - 80)
@@ -1983,6 +2058,24 @@ class App:
                     lambda: self.set_control(not self.control), "on" if self.control else "plain", 13, True)
         text(surf, "Speed %s %%  ·  limit set in Settings  ·  files: logs/study/" % self.cfg["speed"],
              (x + bw + 14, y + 19), 12, MUTED, anchor="midleft")
+        y += 58
+        jog = s.cond == "J" and not self.following()
+        text(surf, "Jog: %s  (Tab switches)" % ("JOINTS" if self.jog_mode == "joints" else "COORDINATES"), (x, y), 15,
+             BEIGE if jog else MUTED, True)
+        text(surf, "" if jog else "off: the master drives (condition M)", (x + w, y + 2), 12, MUTED, anchor="topright")
+        y += 26
+        legend = ((("Q / A", "turret"), ("W / S", "shoulder"), ("E / D", "elbow"), ("R / F", "wrist pitch"))
+                  if self.jog_mode == "joints" else
+                  (("← / →", "turret"), ("↑ / ↓", "reach"), ("PgUp / PgDn", "height"), ("Home / End", "tool angle")))
+        legend += (("T / G", "wrist roll"), ("Y / H", "gripper close / open"), ("Shift", "fine, x 0.25"))
+        for i, (keys, what) in enumerate(legend):
+            cx, cy = x + (i % 2) * (w // 2), y + (i // 2) * 20
+            text(surf, keys, (cx, cy), 13, BEIGE if jog else MUTED, True)
+            text(surf, what, (cx + 110, cy), 13, MUTED)
+        y += 20 * ((len(legend) + 1) // 2) + 8
+        tip = fk(self.g, self.lengths())[-1]
+        text(surf, "Tip %.0f mm out, %.0f mm up  ·  tool %.0f°  ·  turret %.0f°  ·  gripper %.0f %% open"
+             % (tip[0], tip[1], self.tool, self.turret, self.grip), (x, y), 12, MUTED)
         # the program: start pose, then the points
         x, y = right.x + 18, right.y + 16
         text(surf, "Program (0 = start pose)", (x, y), 15, BEIGE, True)
