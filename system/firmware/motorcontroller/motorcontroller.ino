@@ -22,7 +22,8 @@
 //   play <%>     replay the loaded take at this speed (10-200, 100 = as taught): a minimum-jerk move to its
 //                first pose, then the take, smoothed. A manual move (a r s h o t p x) or a jam stops it
 //   load <n>     load TAKEn from the card      takes   list the takes on the card      del <n>  delete TAKEn
-// Run log on the SD card: every replay leaves RUNnnnn.CSV (see "run log" below), answer U,<n>,<rows>,<dropped bytes>
+// Run log on the SD card: every replay leaves RUNnnnn.CSV (see "run log" below),
+//                answer U,<n>,<rows>,<dropped bytes>,<energy J on the CAN joints' bus>
 //   runlog on|off  log the replays or not (every boot starts with it on)   runlog  status: U,on|off,<last n>
 //   runtag <word>  a tag for the next run's header (letters, digits, _ -), e.g. X01_J_L1_t2_test3
 // Waypoint programs (the study's teach task; the Python twin is InterfaceApp program.py):
@@ -604,12 +605,16 @@ void waypointCommand(String a) {
 // A replay (its move-in, the take, then RUN_TAIL_MS holding) leaves RUNnnnn.CSV, one row per replay tick (PLAY_MS):
 //   # run,<n>,tag,<tag>,take,<take number>,take_s,<s>,speed,<%>,mpc,<on|off>,lead,<deg>,start_ms,<millis>
 //   # models,<id>:<wn>:<zeta>,...
-//   t_us,state,ref1,u1,deg1,...,ref4,u4,deg4,turret,grip,bus_V,bus_A,bus_W
-//   # end,<millis>,rows,<n>,dropped,<bytes>,slowest_tick_us,<us>,max_gap_us,<us>,slowest_write_us,<us>
+//   t_us,state,ref1,u1,deg1,...,ref4,u4,deg4,turret,grip,V1,A1,...,V4,A4
+//   # end,<millis>,rows,<n>,dropped,<bytes>,slowest_tick_us,<us>,max_gap_us,<us>,slowest_write_us,<us>,
+//     energy_J,<J>,status_misses,<n>
 // state: m move-in, p take, h hold after it. ref = the take (smoothed), u = the setpoint sent (the MPC's or the take),
 // deg = measured: the MPC's own read for joints it ran, else one read after the setpoints went out. Rows go into a
 // RAM ring and reach the card in 512-byte blocks from loop(), outside the replay tick, into a preallocated file, so a
-// block write never searches for free clusters. The bus columns stay empty until the INA228 is fitted.
+// block write never searches for free clusters. V and A: each driver's bus voltage and current (its status frame,
+// 0.01 V and 0.01 A steps; the drivers report no negative current), read every row; empty when a driver did not
+// answer. energy_J = sum over the rows of (sum of V x A) x the time since the row before, on rows where all four
+// answered (the servos of the turret and gripper have their own supply and are not in it).
 const uint32_t RUN_TAIL_MS = 1000;
 const int RUN_RING = 16384;                 // a multiple of 512: 2.5 s of rows
 DMAMEM char runRing[RUN_RING];
@@ -617,10 +622,9 @@ uint32_t runHead = 0, runTail = 0;          // bytes in and out of the ring, eve
 FsFile runFile;                             // SdFat directly, for preAllocate
 bool runLogOn = true, runOpen = false;
 int runNo = 0;                              // the last RUNnnnn on the card
-uint32_t runRows, runDropped, runT0, runTickMax, runGapMax, runWriteMax, runLastTick, runHoldAt;
+uint32_t runRows, runDropped, runT0, runTickMax, runGapMax, runWriteMax, runLastTick, runHoldAt, runMisses;
+float runEnergy, runPowerLast;              // J so far; W of the row before (-1 = unknown)
 char runTag[32] = "";
-
-bool powerRead(float &v, float &a, float &w) { return false; }  // the INA228 comes with F7
 
 void runPut(const char *txt, int n) {       // into the ring, or counted as dropped when it is full
   if (n <= 0) return;
@@ -658,19 +662,20 @@ void runWriteBlock(uint32_t n) {            // n bytes from the ring's tail to t
 
 void runClose() {                           // the end line, everything left, then the answer to the app
   if (!runOpen) return;
-  runPrintf("# end,%lu,rows,%lu,dropped,%lu,slowest_tick_us,%lu,max_gap_us,%lu,slowest_write_us,%lu\n",
-            (unsigned long)millis(), (unsigned long)runRows, (unsigned long)runDropped, (unsigned long)runTickMax,
-            (unsigned long)runGapMax, (unsigned long)runWriteMax);
+  runPrintf("# end,%lu,rows,%lu,dropped,%lu,slowest_tick_us,%lu,max_gap_us,%lu,slowest_write_us,%lu,energy_J,%.3f,"
+            "status_misses,%lu\n", (unsigned long)millis(), (unsigned long)runRows, (unsigned long)runDropped,
+            (unsigned long)runTickMax, (unsigned long)runGapMax, (unsigned long)runWriteMax, runEnergy,
+            (unsigned long)runMisses);
   while (runHead != runTail) {
     uint32_t at = runTail % RUN_RING;
     runWriteBlock(min(runHead - runTail, (uint32_t)(RUN_RING - at)));
   }
   runFile.close();
   runOpen = false;
-  gateway.printf("U,%d,%lu,%lu\n", runNo, (unsigned long)runRows, (unsigned long)runDropped);
-  Serial.printf("run log RUN%04d.CSV: %lu rows, %lu bytes dropped, slowest write %lu us, longest tick gap %lu us\n",
-                runNo, (unsigned long)runRows, (unsigned long)runDropped, (unsigned long)runWriteMax,
-                (unsigned long)runGapMax);
+  gateway.printf("U,%d,%lu,%lu,%.3f\n", runNo, (unsigned long)runRows, (unsigned long)runDropped, runEnergy);
+  Serial.printf("run log RUN%04d.CSV: %lu rows, %.2f J, %lu bytes dropped, slowest write %lu us, longest tick gap "
+                "%lu us\n", runNo, (unsigned long)runRows, runEnergy, (unsigned long)runDropped,
+                (unsigned long)runWriteMax, (unsigned long)runGapMax);
 }
 
 void runOpenLog(float speedPct, float seconds) {  // a replay starts: a new file, sized for the whole run
@@ -688,7 +693,9 @@ void runOpenLog(float speedPct, float seconds) {  // a replay starts: a new file
     Serial.println("run log: no contiguous space, written without preallocation");
   runNo++;
   runOpen = true;
-  runHead = runTail = runRows = runDropped = runTickMax = runGapMax = runWriteMax = runHoldAt = 0;
+  runHead = runTail = runRows = runDropped = runTickMax = runGapMax = runWriteMax = runHoldAt = runMisses = 0;
+  runEnergy = 0;
+  runPowerLast = -1;
   runT0 = runLastTick = micros();
   runPrintf("# run,%d,tag,%s,take,%d,take_s,%.2f,speed,%.0f,mpc,%s,lead,%.1f,start_ms,%lu\n", runNo,
             runTag[0] ? runTag : "-", takeNo, takeLen * TAKE_MS / 1000.0f, speedPct, mpcOn ? "on" : "off", mpc[1].lead,
@@ -696,15 +703,15 @@ void runOpenLog(float speedPct, float seconds) {  // a replay starts: a new file
   runTag[0] = 0;
   runPrintf("# models");
   for (uint8_t id : IDS) runPrintf(",%d:%.2f:%.2f", id, mpc[id].ready ? mpc[id].wn : 0, mpc[id].ready ? mpc[id].zeta : 0);
-  runPrintf("\nt_us,state,ref1,u1,deg1,ref2,u2,deg2,ref3,u3,deg3,ref4,u4,deg4,turret,grip,bus_V,bus_A,bus_W\n");
+  runPrintf("\nt_us,state,ref1,u1,deg1,ref2,u2,deg2,ref3,u3,deg3,ref4,u4,deg4,turret,grip,V1,A1,V2,A2,V3,A3,V4,A4\n");
 }
 
 void runRow(char state, const float *ref, const float *u, bool viaMpc) {
   if (!runOpen) return;
-  uint32_t now = micros();
-  if (runRows) runGapMax = max(runGapMax, now - runLastTick);
+  uint32_t now = micros(), gap = now - runLastTick;
+  if (runRows) runGapMax = max(runGapMax, gap);
   runLastTick = now;
-  char line[256];
+  char line[320];
   int n = snprintf(line, sizeof line, "%lu,%c", (unsigned long)(now - runT0), state);
   for (int i = 0; i < 4; i++) {
     uint8_t id = IDS[i];
@@ -713,9 +720,22 @@ void runRow(char state, const float *ref, const float *u, bool viaMpc) {
     n += snprintf(line + n, sizeof line - n, ",%.2f,%.2f,", ref[i], u[i]);
     if (ok) n += snprintf(line + n, sizeof line - n, "%.2f", bus.m[id].deg - zeroDeg[id]);
   }
-  float v, a, w;
-  n += powerRead(v, a, w) ? snprintf(line + n, sizeof line - n, ",%.2f,%.2f,%.3f,%.3f,%.3f\n", u[4], u[5], v, a, w)
-                          : snprintf(line + n, sizeof line - n, ",%.2f,%.2f,,,\n", u[4], u[5]);
+  n += snprintf(line + n, sizeof line - n, ",%.2f,%.2f", u[4], u[5]);
+  float power = 0;
+  bool all = true;
+  for (uint8_t id : IDS) {                  // each driver's bus voltage and current
+    if (bus.status(id)) {
+      n += snprintf(line + n, sizeof line - n, ",%.2f,%.2f", bus.m[id].volts, bus.m[id].busAmps);
+      power += bus.m[id].volts * bus.m[id].busAmps;
+    } else {
+      n += snprintf(line + n, sizeof line - n, ",,");
+      all = false;
+      runMisses++;
+    }
+  }
+  n += snprintf(line + n, sizeof line - n, "\n");
+  if (runRows && runPowerLast >= 0) runEnergy += runPowerLast * gap / 1e6f;  // the power held since the row before
+  runPowerLast = all ? power : -1;
   runPut(line, min(n, (int)sizeof line - 1));
   runRows++;
 }

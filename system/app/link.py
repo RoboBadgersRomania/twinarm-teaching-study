@@ -15,7 +15,7 @@ Teensy -> PC   T,id,ok,deg,target,amps,tempC,volts,busAmps,mode,fault,jammed   o
                Q,on|off,lead,slowestUs,id:wn:zeta,...   the replay MPC, answer to "mpc ..." (wn 0 = no model)
                Q,test,ok,us   answer to "mpc test"
                W,points | W,made,points,seconds | W,fail,why   answers to the waypoint commands "w c|p|m"
-               U,n,rows,dropped   a replay's run log closed on the SD card (RUNnnnn.CSV)
+               U,n,rows,dropped,J   a replay's run log closed on the SD card (RUNnnnn.CSV), its energy on the CAN bus
                U,on|off,last n    answer to "runlog"
                Z,id,ok,offset   answer to "<id> z": the joint's arm zero set where it is, offset from its driver origin
 gateway -> PC  M,turret,shoulder,elbow,wristPitch,rollPot%,gripClosed,okBits   the master arm 20 times a second:
@@ -221,8 +221,9 @@ class Link:
                 self.program = {"made": False, "points": int(f[1]), "seen": t}
             elif f[0] == "U" and len(f) == 3 and f[1] in ("on", "off"):
                 self.runlog = {"on": f[1] == "on", "last": int(f[2]), "seen": t}
-            elif f[0] == "U" and len(f) == 4:
-                self.run = {"no": int(f[1]), "rows": int(f[2]), "dropped": int(f[3]), "seen": t}
+            elif f[0] == "U" and len(f) in (4, 5):  # 4 = before the energy was added
+                self.run = {"no": int(f[1]), "rows": int(f[2]), "dropped": int(f[3]),
+                            "energy": float(f[4]) if len(f) == 5 else None, "seen": t}
             elif f[0] == "V" and len(f) == 2:
                 self.firmware = f[1]
             elif f[0] == "K" and len(f) == 3 and f[1] != "end":
