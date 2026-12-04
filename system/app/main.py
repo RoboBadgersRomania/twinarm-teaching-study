@@ -16,6 +16,7 @@ import time
 import pygame
 
 import compare
+import study
 import tune
 from arm import fk, ik, wrap
 from link import MODES, RADIO_STATES, Link, is_serial
@@ -36,6 +37,11 @@ JOINTS = [  # name, CAN driver id, graph colour; the first three are the side-vi
     ("Wrist roll", 4, (120, 150, 245)),
 ]
 TOP, SIDE, BAR = 60, 92, 64  # top bar height, sidebar width, control bar height
+STUDY_KEYS = {  # Study tab: the participant's pedal sends F1-F3, the experimenter's keys are F5-F9
+    pygame.K_F1: "study_save", pygame.K_F2: "study_delete", pygame.K_F3: "study_test",
+    pygame.K_F5: "study_start", pygame.K_F6: "study_pause", pygame.K_F7: "study_resume",
+    pygame.K_F8: "study_success", pygame.K_F9: "study_fail",
+}
 ALIGN_H = 112  # the master / follower alignment strip on the Manual tab
 AXIS_X, AXIS_Y, AXIS_Z = (230, 72, 77), (96, 196, 120), (90, 140, 245)  # as Blender / Fusion colour them
 CAM_HOME = (-60.0, 24.0)  # azimuth, elevation (deg) of the 3D view's home: front-right, a little above
@@ -75,6 +81,7 @@ DEFAULTS = {
     "tuning": {},                               # "<CAN id>": [pos kp, pos ki, vel kp, vel ki, max amps] as typed
     "window": 20,                               # graph history, s
     "mirror": 0,                                # 1 = arm faces left, as in the photo
+    "study_limit": 480,                         # s of active time a study trial may take (fixed at the pilot)
 }
 ROWS = [  # label, key[, step, min, max]; no step = toggle, key None = section title
     ("Arm geometry", None),
@@ -98,6 +105,8 @@ ROWS = [  # label, key[, step, min, max]; no step = toggle, key None = section t
     ("Roll driver rpm per output rpm", "roll_units", 1, 1, 50),
     ("Display", None),
     ("Graph window (s)", "window", 5, 5, 120), ("Mirror view (arm faces left)", "mirror"),
+    ("Study", None),
+    ("Trial time limit (s)", "study_limit", 30, 60, 1800),
 ]
 GAIN_NAMES = ("Position Kp", "Position Ki", "Velocity Kp", "Velocity Ki")  # tune.py's gain index order
 CALIBRATION = {"zero1", "zero2", "zero3", "sign1", "sign2", "sign3", "sign4", "sign_t", "sign_g", "sign_pr"}
@@ -246,6 +255,14 @@ def icon_replay(s, c, col):
     pygame.draw.polygon(s, col, [(x - 3, y - 5), (x - 3, y + 5), (x + 5, y)])
 
 
+def icon_study(s, c, col):
+    x, y = c
+    pygame.draw.circle(s, col, (x, y + 2), 12, 2)
+    pygame.draw.line(s, col, (x, y + 2), (x, y - 5), 2)
+    pygame.draw.line(s, col, (x, y + 2), (x + 5, y + 5), 2)
+    pygame.draw.rect(s, col, (x - 3, y - 15, 6, 3))
+
+
 def icon_antenna(s, c, col):
     x, y = c
     pygame.draw.line(s, col, (x, y - 4), (x, y + 13), 2)
@@ -305,6 +322,10 @@ class App:
         self.hits, self.view, self.tip_px, self.cursor, self.layer = [], (0, 0, 1, 1), None, None, None
         self.card_pick = {}             # chosen spot per info card, kept while it stays clear
         self.ports, self.ports_at = [], 0.0  # USB serial ports seen, for the Connection panel
+        self.fields["scode"] = ""        # Study tab: participant code (P01..., X01... for the pilot)
+        self.study = study.Study(os.path.join(HERE, "logs", "study"), self.log_clock, self.link.mark)
+        self.test_run = None            # a study test in progress: phase, program, pose before it, timing
+        self.stop_armed = 0.0           # first F9 while teaching: a second one stops the trial
         self.running = True
         if host:
             self.connect()
@@ -513,10 +534,7 @@ class App:
             if self.link.master.get("grip_held"):  # only while the button is held: closing, or opening, by press
                 step = self.cfg["grip_rate"] * dt
                 self.grip += clamp(self.master_grip() - self.grip, -step, step)
-        targets = {JOINTS[i][1]: self.motor(i, self.g[i]) for i in range(3)}
-        targets[JOINTS[3][1]] = self.cfg["sign4"] * self.roll
-        targets["t"] = self.cfg["sign_t"] * self.turret
-        targets["p"] = self.grip_from(self.grip)
+        targets = self.pose_targets()
         full = time.monotonic() - self.full_at > 0.5  # resend everything twice a second in case a datagram got lost
         lines = []
         for key, v in targets.items():
@@ -526,6 +544,15 @@ class App:
         if full:
             self.full_at = time.monotonic()
         self.link.send(*lines)
+
+    def pose_targets(self):
+        """What the follower is told for the commanded pose: CAN id -> deg from the arm zero, "t" turret deg,
+        "p" the gripper value the Teensy takes."""
+        targets = {JOINTS[i][1]: self.motor(i, self.g[i]) for i in range(3)}
+        targets[JOINTS[3][1]] = self.cfg["sign4"] * self.roll
+        targets["t"] = self.cfg["sign_t"] * self.turret
+        targets["p"] = self.grip_from(self.grip)
+        return targets
 
     def connect(self):
         host, port = self.fields["host"].strip(), self.fields["port"].strip()
@@ -850,6 +877,9 @@ class App:
                    else "Read the gains first: there is nothing to scale")
 
     def open_tab(self, i):
+        if i != 4 and self.study.state in study.RUNNING:
+            self.toast("A study trial is running: finish it, or stop it with F9 twice")
+            return
         self.tab = i
         if i == 1 and self.link.robot_online():
             self.read_tuning()
@@ -1105,10 +1135,12 @@ class App:
             self.solve(self.drag_mm if self.drag else fk(self.g, self.lengths())[-1])
         elif e.type == pygame.TEXTINPUT and self.focus:
             digits = self.focus in ("port", "speed", "rspeed")
-            ok = "0123456789" if digits else None if self.focus == "host" else "0123456789.-"
+            ok = ("0123456789" if digits else None if self.focus == "host" else "PXpx0123456789" if self.focus == "scode"
+                  else "0123456789.-")
             if ok is None or all(ch in ok for ch in e.text):
-                cap = {"speed": 3, "rspeed": 3, "host": 64}.get(self.focus, 12)
-                self.fields[self.focus] = (self.fields[self.focus] + e.text)[:cap]
+                cap = {"speed": 3, "rspeed": 3, "host": 64, "scode": 3}.get(self.focus, 12)
+                self.fields[self.focus] = (self.fields[self.focus] + e.text)[:cap].upper() if self.focus == "scode" \
+                    else (self.fields[self.focus] + e.text)[:cap]
         elif e.type == pygame.KEYDOWN:
             self.key(e.key)
 
@@ -1128,7 +1160,9 @@ class App:
                 if self.focus == "speed":
                     self.fields["speed"] = str(self.cfg["speed"])  # Esc drops the edit
                 self.focus = None
-        elif k == pygame.K_i:
+        elif self.tab == 4 and k in STUDY_KEYS:
+            getattr(self, STUDY_KEYS[k])()
+        elif k == pygame.K_i and self.study.state not in study.RUNNING:  # no idle move in the middle of a trial
             self.idle()
         elif k == pygame.K_ESCAPE:
             if self.panel:
@@ -1196,6 +1230,166 @@ class App:
         if now - self.tick_at >= 0.05:  # commands at 20 Hz
             self.control_tick(min(0.2, now - self.tick_at))
             self.tick_at = now
+        if self.study.tick():  # the trial's time limit
+            if self.test_run:
+                self.link.send("stop")
+                self.test_run = None
+            self.toast("Time limit: the trial is over")
+        self.test_tick()
+
+    # ---------- the study: trials on the Study tab (study.py keeps the state and the files) ----------
+
+    def log_clock(self):
+        return time.monotonic() - self.link.log_t0  # the session log's clock
+
+    def study_pose(self):
+        """The commanded pose as a waypoint: joints 1-4, turret, gripper, in the Teensy's units."""
+        t = self.pose_targets()
+        return tuple(t[j[1]] for j in JOINTS) + (t["t"], t["p"])
+
+    def study_said(self, err, ok_msg=None):
+        if err:
+            self.toast(err)
+        elif ok_msg:
+            self.toast(ok_msg)
+        return not err
+
+    def study_set(self, **kw):
+        self.study_said(self.study.setup(**kw))
+
+    def study_start(self):
+        s = self.study
+        if s.state != study.READY:
+            return self.toast("Start only from READY (Next trial first)")
+        s.setup(code=self.fields["scode"])
+        if not study.CODE_RE.match(s.code):
+            return self.toast("Participant code first: P01... (pilot X01...), never a name")
+        if not self.connected or not self.link.robot_online():
+            return self.toast("Connect to the arm first")
+        if self.link.ser is not None:
+            return self.toast("The study runs over WiFi in both conditions: connect to the gateway's address")
+        if not self.link.recorder():
+            return self.toast("No recorder on the Teensy: flash the study's motorcontroller.ino")
+        if s.cond == "M" and not self.link.master_online():
+            return self.toast("Condition M needs the master's readings: check its gateway")
+        s.limit = float(self.cfg["study_limit"])
+        self.follow = s.cond == "M"  # M: the master drives, keys off; J: the keys drive, the master is ignored
+        if not self.control:
+            self.set_control(True)
+            if not self.control:
+                return
+        mp = self.link.mpc
+        self.study_said(s.start(self.study_pose(), "speed=%s rpm_max=%s mpc=%s firmware=%s app=%s" % (
+            self.cfg["speed"], self.cfg["rpm_max"], "?" if not mp else "on" if mp["on"] else "off",
+            (self.link.firmware or "?").replace(" ", "_"), app_version())),
+            "Trial %d started (%s, %s): the clock runs" % (s.trial, s.cond, s.layout))
+
+    def study_save(self):
+        if self.study.state == study.TEACHING and not self.control:
+            return self.toast("Control is OFF: Control ON first")
+        if self.study.state == study.TEACHING and self.follow and self.waiting:
+            return self.toast("Not every joint follows the master yet: bring the master to the arm")
+        n = len(self.study.points) + 1
+        self.study_said(self.study.save_point(self.study_pose()), "Point %d saved" % n)
+
+    def study_delete(self):
+        self.study_said(self.study.delete_point(), "Last point deleted")
+
+    def study_test(self):
+        program = self.study.begin_test()
+        if isinstance(program, str):
+            return self.toast(program)
+        self.test_run = {"phase": "make", "program": program, "pre": self.study_pose(), "tries": 0, "run": False,
+                         "at": 0.0, "s": 0.0}
+        self.set_control(False, "Test %d: the program replays from the start pose" % self.study.tests)
+        self.send_program(program)
+
+    def study_pause(self):
+        self.study_said(self.study.pause(), "Paused: the clock is stopped")
+
+    def study_resume(self):
+        self.study_said(self.study.resume(), "Resumed: the clock runs")
+
+    def study_success(self):
+        self.study_said(self.study.success(), "Success: T_teach %.1f s" % (self.study.test_end or 0))
+
+    def study_fail(self):
+        s = self.study
+        if s.state == study.JUDGING:
+            return self.study_said(s.fail_test(), "Test failed: the participant goes on teaching")
+        if s.state not in study.RUNNING:
+            return self.toast("No trial running")
+        now = time.monotonic()
+        if now - self.stop_armed > 2.0:
+            self.stop_armed = now
+            return self.toast("F9 again to STOP the trial (a fault that is not the participant's)")
+        self.stop_armed = 0.0
+        if self.test_run:
+            self.link.send("stop")
+            self.test_run = None
+        self.study_said(s.stop(), "Trial stopped")
+
+    def study_next(self):
+        if self.study_said(self.study.next_trial()):
+            self.toast("Trial %d ready: put the objects back, the arm in the start pose, then Start (F5)"
+                       % self.study.trial)
+
+    def send_program(self, pts):
+        r = self.test_run
+        self.link.program = None
+        r["at"] = time.monotonic()
+        self.link.send("w c", *["w p " + " ".join("%.2f" % v for v in p) for p in pts], "w m")
+
+    def test_abort(self, why):
+        self.link.send("stop")
+        self.test_run = None
+        self.study.test_error(why)
+        self.toast("Test not run: %s. Control ON, then test again" % why)
+
+    def test_tick(self):
+        """A study test: the program to the Teensy, its replay, then the same back to the pose before the test."""
+        r = self.test_run
+        if not r:
+            return
+        now = time.monotonic()
+        pr, tk = self.link.program, self.link.recorder()
+        back = r["phase"].startswith("return")
+        if r["phase"] in ("make", "return_make"):
+            pts = [r["pre"]] if back else r["program"]
+            if pr and pr["seen"] >= r["at"] and pr.get("made") and pr["points"] == len(pts):
+                if not back:
+                    r["s"] = pr["s"]
+                mp = self.link.mpc
+                self.link.mark("play", pct=100, speed=self.cfg["speed"], rpm_max=self.cfg["rpm_max"],
+                               mpc="?" if not mp else "on" if mp["on"] else "off",
+                               take="return" if back else "test%d" % self.study.tests)
+                self.link.send(*self.speed_lines() + ["play 100"])
+                r.update(phase="return_play" if back else "play", at=now, run=False)
+            elif pr and pr["seen"] >= r["at"] and pr.get("fail"):
+                self.test_abort("the Teensy refused the program (%s)" % pr["fail"])
+            elif now - r["at"] > 2.0:
+                if r["tries"] < 2:
+                    r["tries"] += 1
+                    self.send_program(pts)
+                else:
+                    self.test_abort("no answer from the Teensy")
+            return
+        if tk and tk["seen"] > r["at"] and tk["state"] in ("move", "play"):
+            r["run"] = True
+        elif r["run"] and tk and tk["seen"] > r["at"] and tk["state"] == "idle":
+            if self.jams:
+                return self.test_abort("a joint jammed")
+            if back:
+                self.test_run = None
+                self.set_control(True, "Back where the test started")
+                return
+            self.study.test_ended("program_s=%.2f" % r["s"])
+            r.update(phase="return_make", tries=0)
+            self.send_program([r["pre"]])
+        elif not r["run"] and now - r["at"] > 2.5:
+            self.test_abort("the replay did not start")
+        elif now - r["at"] > r["s"] + 20:  # move-in at most 8 s, plus the take, plus margin
+            self.test_abort("the replay did not end")
 
     # ---------- drawing ----------
 
@@ -1250,7 +1444,7 @@ class App:
         surf.fill(BG)
         content = pygame.Rect(0, TOP, W - SIDE, H - TOP)
         self.tip_px = None  # only the Manual tab has a tip to drag
-        (self.draw_manual, self.draw_config, self.draw_replay, self.draw_master)[self.tab](surf, content)
+        (self.draw_manual, self.draw_config, self.draw_replay, self.draw_master, self.draw_study)[self.tab](surf, content)
         self.draw_sidebar(surf, pygame.Rect(W - SIDE, TOP, SIDE, H - TOP))
         self.draw_top(surf, W)
         if self.panel == "conn":
@@ -1287,7 +1481,8 @@ class App:
         tabs = [("Manual", "Telemetry", icon_remote, None),
                 ("Config", "& tuning", icon_tune, None),
                 ("Teach &", "Replay", icon_replay, None),
-                ("LoRa", "Master", icon_antenna, None)]
+                ("LoRa", "Master", icon_antenna, None),
+                ("Study", "trials", icon_study, None)]
         for i, (l1, l2, icon, later) in enumerate(tabs):
             t = pygame.Rect(r.x + 8, r.y + 12 + i * 96, r.w - 16, 86)
             active = i == self.tab
@@ -1719,6 +1914,90 @@ class App:
             if not armed:
                 icon_trash(surf, bin_r.center, MUTED)
             y += 36
+
+    def draw_study(self, surf, c):
+        s = self.study
+        text(surf, "Study", (c.x + 18, c.y + 12), 20, BEIGE, True)
+        text(surf, "Participant (pedal): F1 save point  ·  F2 delete last  ·  F3 test        Experimenter: F5 start  ·  "
+             "F6 pause  ·  F7 resume  ·  F8 success  ·  F9 fail (twice while teaching: stop the trial)",
+             (c.x + 18, c.y + 40), 12, MUTED)
+        left = pygame.Rect(c.x + 16, c.y + 64, min(600, c.w // 2), c.h - 80)
+        right = pygame.Rect(left.right + 16, left.y, c.right - left.right - 32, left.h)
+        for r in (left, right):
+            pygame.draw.rect(surf, PANEL, r, border_radius=14)
+        x, y, w = left.x + 18, left.y + 16, left.w - 36
+        ready = s.state == study.READY
+        text(surf, "Code", (x, y + 17), 13, BEIGE, True, "midleft")
+        if ready:
+            self.field(surf, pygame.Rect(x + 44, y, 76, 34), "scode")
+        else:
+            text(surf, s.code, (x + 54, y + 17), 15, BEIGE, True, "midleft")
+        bx = x + 136
+        for label, kw in (("J", {"cond": "J"}), ("M", {"cond": "M"}), ("L1", {"layout": "L1"}),
+                          ("L2", {"layout": "L2"})):
+            on = s.cond == label or s.layout == label
+            self.button(surf, pygame.Rect(bx, y, 44, 34), label, (lambda kw=kw: self.study_set(**kw)) if ready else None,
+                        "on" if on else "plain", 14, True)
+            bx += 50 if label != "M" else 62
+        text(surf, "Trial", (bx + 4, y + 17), 13, BEIGE, True, "midleft")
+        self.button(surf, pygame.Rect(bx + 44, y, 30, 34), "-", (lambda: self.study_set(trial=s.trial - 1)) if ready
+                    else None, size=15, bold=True)
+        text(surf, "%d / %d" % (s.trial, study.TRIALS), (bx + 99, y + 17), 15, BEIGE, True, "center")
+        self.button(surf, pygame.Rect(bx + 124, y, 30, 34), "+", (lambda: self.study_set(trial=s.trial + 1)) if ready
+                    else None, size=15, bold=True)
+        y += 54
+        col = {study.READY: MUTED, study.TEACHING: GREEN, study.TESTING: AMBER, study.JUDGING: AMBER,
+               study.DONE: GREEN, study.TIMEOUT: RED_HI, study.STOPPED: RED_HI}[s.state]
+        text(surf, s.state + ("  ·  PAUSED" if s.pause_t is not None else ""), (x, y), 24, col, True)
+        a, lim = s.active(), (s.limit if not ready else float(self.cfg["study_limit"]))
+        text(surf, "%d:%02d / %d:%02d" % (a // 60, a % 60, lim // 60, lim % 60), (x + w, y - 2), 30, BEIGE, True,
+             "topright")
+        y += 44
+        info = "Points %d  ·  deleted %d  ·  tests %d, failed %d" % (len(s.points), s.deleted, s.tests, s.failed)
+        if s.t_teach is not None:
+            info += "  ·  T_teach %.1f s" % s.t_teach
+        text(surf, info, (x, y), 14, BEIGE)
+        y += 24
+        r = self.test_run
+        phase = ("" if not r else {"make": "sending the program", "play": "replaying the program",
+                                   "return_make": "program ended: judge it (F8 / F9)", "return_play":
+                                   "program ended: judge it (F8 / F9); the arm goes back"}[r["phase"]])
+        hint = phase or {study.READY: "Objects in place, arm in the start pose, then Start (F5)",
+                         study.TEACHING: "M: the master drives (Follow ON)" if s.cond == "M"
+                         else "J: the keys drive (Follow OFF)",
+                         study.JUDGING: "Judge the test: Success (F8) or Fail (F9)",
+                         study.DONE: "Trial over: Next trial", study.TIMEOUT: "Trial over: Next trial",
+                         study.STOPPED: "Trial stopped: Next trial (a repeat gets the same trial number)"}.get(s.state, "")
+        text(surf, hint, (x, y), 13, AMBER if r or s.state == study.JUDGING else MUTED)
+        y += 34
+        bw = (w - 20) // 3
+        rows = ((("Save point  F1", self.study_save), ("Delete last  F2", self.study_delete), ("Test  F3", self.study_test)),
+                (("Start  F5", self.study_start), ("Pause  F6", self.study_pause), ("Resume  F7", self.study_resume)),
+                (("Success  F8", self.study_success), ("Fail  F9", self.study_fail), ("Next trial", self.study_next)))
+        for k, row in enumerate(rows):
+            for i, (label, fn) in enumerate(row):
+                self.button(surf, pygame.Rect(x + i * (bw + 10), y, bw, 42), label, fn, "danger" if label.startswith(
+                    "Fail") else "plain", 14, True)
+            y += 52 if k else 64
+        self.button(surf, pygame.Rect(x, y, bw, 38), "Control ON" if not self.control else "Control OFF",
+                    lambda: self.set_control(not self.control), "on" if self.control else "plain", 13, True)
+        text(surf, "Speed %s %%  ·  limit set in Settings  ·  files: logs/study/" % self.cfg["speed"],
+             (x + bw + 14, y + 19), 12, MUTED, anchor="midleft")
+        # the program: start pose, then the points
+        x, y = right.x + 18, right.y + 16
+        text(surf, "Program (0 = start pose)", (x, y), 15, BEIGE, True)
+        y += 30
+        cols = ("#", "J1", "J2", "J3", "J4", "Turret", "Grip")
+        cw = (right.w - 36) / len(cols)
+        for i, h in enumerate(cols):
+            text(surf, h, (x + i * cw, y), 12, MUTED, True)
+        y += 22
+        rows = ([(0, s.start_pose)] if s.start_pose else []) + list(enumerate(s.points, 1))
+        fit = max(1, (right.bottom - y - 12) // 20)
+        for n, p in rows[-fit:]:
+            for i, v in enumerate((str(n),) + tuple("%.1f" % (v if abs(v) >= 0.05 else 0) for v in p)):
+                text(surf, v, (x + i * cw, y), 13, MUTED if n == 0 else BEIGE)
+            y += 20
 
     def draw_master(self, surf, c):
         text(surf, "LoRa Master", (c.x + 18, c.y + 12), 20, BEIGE, True)
