@@ -138,10 +138,11 @@ class Study:
     def next_trial(self):
         if self.state not in OVER:
             return "The trial is not over"
-        if self.trial < TRIALS:
+        repeat = self.state == STOPPED  # a fault that is not the participant's: the same trial again (protocol 8)
+        if not repeat and self.trial < TRIALS:
             self.trial += 1
         self.new_trial()
-        self.event("ready")
+        self.event("ready", "repeat" if repeat else "")
         return None
 
     def finish(self, state, detail=""):
