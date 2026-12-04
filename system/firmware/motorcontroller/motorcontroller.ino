@@ -22,6 +22,13 @@
 //   play <%>     replay the loaded take at this speed (10-200, 100 = as taught): a minimum-jerk move to its
 //                first pose, then the take, smoothed. A manual move (a r s h o t p x) or a jam stops it
 //   load <n>     load TAKEn from the card      takes   list the takes on the card      del <n>  delete TAKEn
+// Waypoint programs (the study's teach task; the Python twin is InterfaceApp program.py):
+//   w c          clear the points                                       answer W,<points>
+//   w p <j1> <j2> <j3> <j4> <turret> <grip>   add a point: the pose the app was commanding  answer W,<points>
+//   w m          make the take from the points, in RAM (not saved on the card), ready for play:
+//                minimum-jerk segments, T = max(WP_T_MIN, largest move of j1-j4 and turret / WP_V_NOM), none for a
+//                point that repeats the last pose; a gripper change gets its own WP_T_MIN segment with the arm
+//                still, after the arm arrives           answer W,made,<points>,<take seconds>  or  W,fail,<why>
 // MPC for the replay, on for joints with a model (JointMPC.h; the maths and a simulated comparison in
 // InterfaceApp/mpc.py). Models and lead are kept in EEPROM:
 //   mpc <id> <wn> <zeta>   the joint's model, from its step-test fit (the app sends model_fit.json)   mpc 2 14.9 0.52
@@ -523,6 +530,72 @@ float minJerk(float s) {                    // 0..1 -> 0..1 with zero speed and 
   return s * s * s * (10 - 15 * s + 6 * s * s);
 }
 
+// ---------- waypoint programs ----------
+const int WP_MAX = 64;
+const float WP_T_MIN = 0.8f, WP_V_NOM = 30;  // s, deg/s: approved for the study (2026-12-04)
+float wp[WP_MAX][NV];
+int wpN = 0;
+
+void putSample(const float *q) {
+  if (takeLen < TAKE_MAX)
+    for (int k = 0; k < NV; k++) take[takeLen][k] = lroundf(q[k] * 100);
+  takeLen++;                                 // past TAKE_MAX: counted, so makeProgram can refuse it
+}
+
+void makeProgram() {
+  if (rec != IDLE) return (void)gateway.println("W,fail,busy");
+  if (!wpN) return (void)gateway.println("W,fail,empty");
+  takeLen = takeNo = 0;
+  putSample(wp[0]);
+  float q[NV];
+  for (int i = 1; i < wpN; i++) {
+    const float *a = wp[i - 1], *b = wp[i];
+    float far = 0;
+    for (int k = 0; k < 5; k++) far = max(far, fabsf(b[k] - a[k]));
+    if (far >= 0.05f) {                      // the arm moves, the gripper holds
+      int n = max(1L, lroundf(max(WP_T_MIN, far / WP_V_NOM) * 1000 / TAKE_MS));
+      for (int j = 1; j <= n; j++) {
+        float f = minJerk(j / (float)n);
+        for (int k = 0; k < 5; k++) q[k] = a[k] + (b[k] - a[k]) * f;
+        q[5] = a[5];
+        putSample(q);
+      }
+    }
+    if (fabsf(b[5] - a[5]) > 0.5f) {         // then the gripper, the arm still
+      int n = lroundf(WP_T_MIN * 1000 / TAKE_MS);
+      for (int j = 1; j <= n; j++) {
+        memcpy(q, b, sizeof q);
+        q[5] = a[5] + (b[5] - a[5]) * minJerk(j / (float)n);
+        putSample(q);
+      }
+    }
+  }
+  if (takeLen > TAKE_MAX) {
+    takeLen = 0;
+    return (void)gateway.println("W,fail,too long");
+  }
+  gateway.printf("W,made,%d,%.2f\n", wpN, (takeLen - 1) * TAKE_MS / 1000.0f);
+  Serial.printf("program: %d points, %.2f s\n", wpN, (takeLen - 1) * TAKE_MS / 1000.0f);
+}
+
+void waypointCommand(String a) {
+  a.trim();
+  float v[NV];
+  if (a == "c") {
+    wpN = 0;
+  } else if (a == "m") {
+    return makeProgram();
+  } else if (a.startsWith("p ") && sscanf(a.c_str() + 2, "%f %f %f %f %f %f", &v[0], &v[1], &v[2], &v[3], &v[4],
+                                          &v[5]) == NV) {
+    if (wpN >= WP_MAX) return (void)gateway.println("W,fail,full");
+    memcpy(wp[wpN++], v, sizeof v);
+  } else {
+    Serial.println("w: c | p <j1> <j2> <j3> <j4> <turret> <grip> | m");
+    return;
+  }
+  gateway.printf("W,%d\n", wpN);
+}
+
 void takeTick() {
   if (rec == RECORDING) {                   // every TAKE_MS of time gets a sample, even across a slow loop
     int upTo = min((int)(recClock / TAKE_MS) + 1, TAKE_MAX);
@@ -603,6 +676,7 @@ void command(String s, bool echo) {
     return;
   }
   if (s == "takes") return listTakes();
+  if (s.startsWith("w ")) return waypointCommand(s.substring(2));
   if (s == "ver") {
     gateway.printf("V,%s %s\n", __DATE__, __TIME__);
     Serial.printf("firmware built %s %s\n", __DATE__, __TIME__);

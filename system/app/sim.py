@@ -18,6 +18,8 @@ import socket
 import sys
 import time
 
+import program
+
 sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 sock.bind(("127.0.0.1", 4210))
 sock.setblocking(False)
@@ -28,6 +30,7 @@ jam_cfg = [4.0, 400]  # tolerance deg, time ms (0 = off)
 backup = {}           # the gateway's flash gain backup: id -> 4 gains
 rec = {"state": "idle", "no": 0, "take": [], "t0": 0.0, "speed": 1.0}  # the Teensy's recorder, at the 10 Hz tick
 takes = {}            # its SD card: number -> samples ({CAN id: target} every 0.1 s)
+waypoints = []        # the Teensy's waypoint program (w c / w p / w m)
 mpc_state = {"models": {}, "on": True}  # the Teensy's replay MPC, state only: the sim's replay ignores it
 SIM_DROP_END = "--drop-end" in sys.argv  # lose every step test's end line, as a lossy WiFi might
 HIDDEN_CAP = {4: 15.0} if "--slow-roll" in sys.argv else {}  # deg/s the driver itself allows, whatever 'v' says
@@ -85,6 +88,24 @@ def command(line):
     elif line.startswith("del "):
         takes.pop(int(line[4:]), None)
         command("takes")
+    elif f and f[0] == "w":  # waypoint programs: the take is made as program.py makes it, at the 10 Hz tick
+        if f[1:] == ["c"]:
+            waypoints.clear()
+        elif f[1:2] == ["p"] and len(f) == 8:
+            if len(waypoints) >= program.MAX_POINTS:
+                sock.sendto(b"W,fail,full\n", pc)
+                return
+            waypoints.append([float(v) for v in f[2:]])
+        elif f[1:] == ["m"]:
+            if rec["state"] != "idle" or not waypoints:
+                sock.sendto(b"W,fail,busy\n" if waypoints else b"W,fail,empty\n", pc)
+                return
+            rec.update(no=0, take=[{i: s[i - 1] for i in (1, 2, 3, 4)} for s in program.make_take(waypoints, 0.1)])
+            sock.sendto(("W,made,%d,%.2f\n" % (len(waypoints), program.duration(waypoints))).encode(), pc)
+            return
+        else:
+            return
+        sock.sendto(("W,%d\n" % len(waypoints)).encode(), pc)
     elif line == "ver":
         sock.sendto(b"V,sim\n", pc)
     elif line == "takes":

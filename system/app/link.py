@@ -14,6 +14,7 @@ Teensy -> PC   T,id,ok,deg,target,amps,tempC,volts,busAmps,mode,fault,jammed   o
                K,n,seconds ... K,end,count   the takes on the Teensy's SD card, answer to "takes"
                Q,on|off,lead,slowestUs,id:wn:zeta,...   the replay MPC, answer to "mpc ..." (wn 0 = no model)
                Q,test,ok,us   answer to "mpc test"
+               W,points | W,made,points,seconds | W,fail,why   answers to the waypoint commands "w c|p|m"
                Z,id,ok,offset   answer to "<id> z": the joint's arm zero set where it is, offset from its driver origin
 gateway -> PC  M,turret,shoulder,elbow,wristPitch,rollPot%,gripClosed,okBits   the master arm 20 times a second:
                joints 0..360 deg (-1 no reading), the wrist-roll pot 0..100 %, the gripper button's state (1 closed)
@@ -73,6 +74,7 @@ class Link:
         self.zeros = {}                      # CAN id -> answer to "<id> z": ok, offset from the driver origin, time
         self.logf, self.log_t0 = None, 0.0   # session log: every line in (<) and out (>), seconds since connecting
         self.firmware = None                 # the Teensy's build date (answer to "ver")
+        self.program = None                  # last W line: the waypoint program on the Teensy
 
     def connect(self, host, port=0):
         """A COM port (or /dev/tty...) is the master's gateway on USB; OSError if it cannot be opened."""
@@ -208,6 +210,12 @@ class Link:
             elif f[0] == "R" and len(f) in (6, 7):  # 6 = firmware before the Teensy's clock was added
                 self.take = {"state": f[1], "no": int(f[2]), "at": float(f[3]), "len": float(f[4]), "sd": f[5] == "1",
                              "ms": int(f[6]) if len(f) == 7 else None, "seen": t}
+            elif f[0] == "W" and len(f) == 4 and f[1] == "made":
+                self.program = {"made": True, "points": int(f[2]), "s": float(f[3]), "seen": t}
+            elif f[0] == "W" and len(f) == 3 and f[1] == "fail":
+                self.program = {"made": False, "fail": f[2], "seen": t}
+            elif f[0] == "W" and len(f) == 2:
+                self.program = {"made": False, "points": int(f[1]), "seen": t}
             elif f[0] == "V" and len(f) == 2:
                 self.firmware = f[1]
             elif f[0] == "K" and len(f) == 3 and f[1] != "end":
