@@ -22,6 +22,9 @@
 //   play <%>     replay the loaded take at this speed (10-200, 100 = as taught): a minimum-jerk move to its
 //                first pose, then the take, smoothed. A manual move (a r s h o t p x) or a jam stops it
 //   load <n>     load TAKEn from the card      takes   list the takes on the card      del <n>  delete TAKEn
+// Run log on the SD card: every replay leaves RUNnnnn.CSV (see "run log" below), answer U,<n>,<rows>,<dropped bytes>
+//   runlog on|off  log the replays or not (every boot starts with it on)   runlog  status: U,on|off,<last n>
+//   runtag <word>  a tag for the next run's header (letters, digits, _ -), e.g. X01_J_L1_t2_test3
 // Waypoint programs (the study's teach task; the Python twin is InterfaceApp program.py):
 //   w c          clear the points                                       answer W,<points>
 //   w p <j1> <j2> <j3> <j4> <turret> <grip>   add a point: the pose the app was commanding  answer W,<points>
@@ -521,6 +524,7 @@ void startReplay(float speedPct) {
   playPos = 0;
   recClock = 0;
   rec = MOVING_IN;
+  runOpenLog(playSpeed * 100, moveInMs / 1000.0f + takeLen * TAKE_MS / 1000.0f / playSpeed);
   Serial.printf("take: moving to the first pose in %.1f s, then replaying at %.0f %%\n", moveInMs / 1000.0f,
                 playSpeed * 100);
 }
@@ -596,6 +600,156 @@ void waypointCommand(String a) {
   gateway.printf("W,%d\n", wpN);
 }
 
+// ---------- run log on the SD card ----------
+// A replay (its move-in, the take, then RUN_TAIL_MS holding) leaves RUNnnnn.CSV, one row per replay tick (PLAY_MS):
+//   # run,<n>,tag,<tag>,take,<take number>,take_s,<s>,speed,<%>,mpc,<on|off>,lead,<deg>,start_ms,<millis>
+//   # models,<id>:<wn>:<zeta>,...
+//   t_us,state,ref1,u1,deg1,...,ref4,u4,deg4,turret,grip,bus_V,bus_A,bus_W
+//   # end,<millis>,rows,<n>,dropped,<bytes>,slowest_tick_us,<us>,max_gap_us,<us>,slowest_write_us,<us>
+// state: m move-in, p take, h hold after it. ref = the take (smoothed), u = the setpoint sent (the MPC's or the take),
+// deg = measured: the MPC's own read for joints it ran, else one read after the setpoints went out. Rows go into a
+// RAM ring and reach the card in 512-byte blocks from loop(), outside the replay tick, into a preallocated file, so a
+// block write never searches for free clusters. The bus columns stay empty until the INA228 is fitted.
+const uint32_t RUN_TAIL_MS = 1000;
+const int RUN_RING = 16384;                 // a multiple of 512: 2.5 s of rows
+DMAMEM char runRing[RUN_RING];
+uint32_t runHead = 0, runTail = 0;          // bytes in and out of the ring, ever (index = % RUN_RING)
+FsFile runFile;                             // SdFat directly, for preAllocate
+bool runLogOn = true, runOpen = false;
+int runNo = 0;                              // the last RUNnnnn on the card
+uint32_t runRows, runDropped, runT0, runTickMax, runGapMax, runWriteMax, runLastTick, runHoldAt;
+char runTag[32] = "";
+
+bool powerRead(float &v, float &a, float &w) { return false; }  // the INA228 comes with F7
+
+void runPut(const char *txt, int n) {       // into the ring, or counted as dropped when it is full
+  if (n <= 0) return;
+  if (runHead - runTail + n > (uint32_t)RUN_RING) {
+    runDropped += n;
+    return;
+  }
+  for (int i = 0; i < n; i++) runRing[(runHead + i) % RUN_RING] = txt[i];
+  runHead += n;
+}
+
+void runPrintf(const char *fmt, ...) {
+  char line[256];
+  va_list ap;
+  va_start(ap, fmt);
+  int n = vsnprintf(line, sizeof line, fmt, ap);
+  va_end(ap);
+  runPut(line, min(n, (int)sizeof line - 1));
+}
+
+void runFindLast() {                        // the highest RUNnnnn on the card, once at boot
+  File dir = sdOk ? SD.open("/") : File();
+  for (File e; dir && (e = dir.openNextFile()); e.close()) {
+    int n;
+    if (sscanf(e.name(), "RUN%4d.CSV", &n) == 1) runNo = max(runNo, n);
+  }
+}
+
+void runWriteBlock(uint32_t n) {            // n bytes from the ring's tail to the card
+  uint32_t t0 = micros();
+  runFile.write(runRing + runTail % RUN_RING, n);
+  runTail += n;
+  runWriteMax = max(runWriteMax, micros() - t0);
+}
+
+void runClose() {                           // the end line, everything left, then the answer to the app
+  if (!runOpen) return;
+  runPrintf("# end,%lu,rows,%lu,dropped,%lu,slowest_tick_us,%lu,max_gap_us,%lu,slowest_write_us,%lu\n",
+            (unsigned long)millis(), (unsigned long)runRows, (unsigned long)runDropped, (unsigned long)runTickMax,
+            (unsigned long)runGapMax, (unsigned long)runWriteMax);
+  while (runHead != runTail) {
+    uint32_t at = runTail % RUN_RING;
+    runWriteBlock(min(runHead - runTail, (uint32_t)(RUN_RING - at)));
+  }
+  runFile.close();
+  runOpen = false;
+  gateway.printf("U,%d,%lu,%lu\n", runNo, (unsigned long)runRows, (unsigned long)runDropped);
+  Serial.printf("run log RUN%04d.CSV: %lu rows, %lu bytes dropped, slowest write %lu us, longest tick gap %lu us\n",
+                runNo, (unsigned long)runRows, (unsigned long)runDropped, (unsigned long)runWriteMax,
+                (unsigned long)runGapMax);
+}
+
+void runOpenLog(float speedPct, float seconds) {  // a replay starts: a new file, sized for the whole run
+  runClose();
+  if (!runLogOn || !sdOk) return;
+  char name[24];
+  snprintf(name, sizeof name, "RUN%04d.CSV", runNo + 1);
+  runFile = SD.sdfs.open(name, O_WRONLY | O_CREAT | O_TRUNC);
+  if (!runFile) {
+    Serial.printf("run log: cannot create %s\n", name);
+    return;
+  }
+  uint64_t bytes = (uint64_t)((seconds + 4) * 1000 / PLAY_MS) * 200 + 4096;
+  if (!runFile.preAllocate(min(bytes, (uint64_t)256 << 20)))
+    Serial.println("run log: no contiguous space, written without preallocation");
+  runNo++;
+  runOpen = true;
+  runHead = runTail = runRows = runDropped = runTickMax = runGapMax = runWriteMax = runHoldAt = 0;
+  runT0 = runLastTick = micros();
+  runPrintf("# run,%d,tag,%s,take,%d,take_s,%.2f,speed,%.0f,mpc,%s,lead,%.1f,start_ms,%lu\n", runNo,
+            runTag[0] ? runTag : "-", takeNo, takeLen * TAKE_MS / 1000.0f, speedPct, mpcOn ? "on" : "off", mpc[1].lead,
+            (unsigned long)millis());
+  runTag[0] = 0;
+  runPrintf("# models");
+  for (uint8_t id : IDS) runPrintf(",%d:%.2f:%.2f", id, mpc[id].ready ? mpc[id].wn : 0, mpc[id].ready ? mpc[id].zeta : 0);
+  runPrintf("\nt_us,state,ref1,u1,deg1,ref2,u2,deg2,ref3,u3,deg3,ref4,u4,deg4,turret,grip,bus_V,bus_A,bus_W\n");
+}
+
+void runRow(char state, const float *ref, const float *u, bool viaMpc) {
+  if (!runOpen) return;
+  uint32_t now = micros();
+  if (runRows) runGapMax = max(runGapMax, now - runLastTick);
+  runLastTick = now;
+  char line[256];
+  int n = snprintf(line, sizeof line, "%lu,%c", (unsigned long)(now - runT0), state);
+  for (int i = 0; i < 4; i++) {
+    uint8_t id = IDS[i];
+    bool fresh = viaMpc && mpc[id].ready && !jammed[id];  // the MPC read it this tick
+    bool ok = fresh || bus.readPosition(id);
+    n += snprintf(line + n, sizeof line - n, ",%.2f,%.2f,", ref[i], u[i]);
+    if (ok) n += snprintf(line + n, sizeof line - n, "%.2f", bus.m[id].deg - zeroDeg[id]);
+  }
+  float v, a, w;
+  n += powerRead(v, a, w) ? snprintf(line + n, sizeof line - n, ",%.2f,%.2f,%.3f,%.3f,%.3f\n", u[4], u[5], v, a, w)
+                          : snprintf(line + n, sizeof line - n, ",%.2f,%.2f,,,\n", u[4], u[5]);
+  runPut(line, min(n, (int)sizeof line - 1));
+  runRows++;
+}
+
+void runService() {                         // from loop(): the hold after the replay, one block to the card
+  if (!runOpen) return;
+  static elapsedMillis holdTick;
+  if (!replaying()) {
+    if (!runHoldAt) runHoldAt = millis();
+    if (millis() - runHoldAt >= RUN_TAIL_MS) return runClose();
+    if (holdTick >= PLAY_MS) {
+      holdTick = 0;
+      float q[NV] = {target[1], target[2], target[3], target[4], turretDeg, gripPct};
+      runRow('h', q, q, false);
+    }
+  }
+  if (runHead - runTail >= 512) runWriteBlock(512);  // the tail is always on a block boundary
+}
+
+void runlogCommand(String a) {
+  a.trim();
+  if (a == "on" || a == "off") runLogOn = a == "on";
+  gateway.printf("U,%s,%d\n", runLogOn ? "on" : "off", runNo);
+  Serial.printf("run log %s, last RUN%04d\n", runLogOn ? "on" : "off", runNo);
+}
+
+void runtagCommand(String a) {
+  a.trim();
+  int n = 0;
+  for (unsigned i = 0; i < a.length() && n < (int)sizeof runTag - 1; i++)
+    if (isalnum(a[i]) || a[i] == '_' || a[i] == '-') runTag[n++] = a[i];
+  runTag[n] = 0;
+}
+
 void takeTick() {
   if (rec == RECORDING) {                   // every TAKE_MS of time gets a sample, even across a slow loop
     int upTo = min((int)(recClock / TAKE_MS) + 1, TAKE_MAX);
@@ -610,6 +764,8 @@ void takeTick() {
   tick = 0;
   for (uint8_t id : IDS)
     if (jammed[id]) return stopTake();      // something is in the way
+  uint32_t tickStart = micros();
+  char state = rec == MOVING_IN ? 'm' : 'p';
   float q[NV];
   bool viaMpc = false;
   if (rec == MOVING_IN) {
@@ -635,6 +791,8 @@ void takeTick() {
   memcpy(u, q, sizeof u);
   if (viaMpc) mpcPose(u);                   // the drivers get the MPC's setpoints; q stays the take
   applyPose(u, q);
+  runRow(state, q, u, viaMpc);
+  if (runOpen) runTickMax = max(runTickMax, micros() - tickStart);
 }
 
 void setup() {
@@ -650,6 +808,7 @@ void setup() {
   mpcLoad();
   zeroLoad();
   sdOk = SD.begin(BUILTIN_SDCARD);
+  runFindLast();
   Serial.printf("SD card: %s\n", sdOk ? "ok, takes are saved there" : "NOT FOUND, takes only live in RAM");
   bus.begin(CAN_BAUD);
 
@@ -677,6 +836,8 @@ void command(String s, bool echo) {
   }
   if (s == "takes") return listTakes();
   if (s.startsWith("w ")) return waypointCommand(s.substring(2));
+  if (s == "runlog" || s.startsWith("runlog ")) return runlogCommand(s.substring(6));
+  if (s.startsWith("runtag ")) return runtagCommand(s.substring(7));
   if (s == "ver") {
     gateway.printf("V,%s %s\n", __DATE__, __TIME__);
     Serial.printf("firmware built %s %s\n", __DATE__, __TIME__);
@@ -758,6 +919,7 @@ void loop() {
   if (Serial.available()) command(Serial.readStringUntil('\n'), true);
   if (gateway.available()) command(gateway.readStringUntil('\n'), false);
   takeTick();
+  runService();
   static int lastRec = -1;          // a start or end of recording or replay goes out at once, not 100 ms later
   if (rec != lastRec) {
     lastRec = rec;

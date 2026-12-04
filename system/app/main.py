@@ -1433,11 +1433,11 @@ class App:
             if pr and pr["seen"] >= r["at"] and pr.get("made") and pr["points"] == len(pts):
                 if not back:
                     r["s"] = pr["s"]
-                mp = self.link.mpc
+                mp, s = self.link.mpc, self.study
+                tag = "%s_%s_%s_t%d_%s%d" % (s.code, s.cond, s.layout, s.trial, "ret" if back else "test", s.tests)
                 self.link.mark("play", pct=100, speed=self.cfg["speed"], rpm_max=self.cfg["rpm_max"],
-                               mpc="?" if not mp else "on" if mp["on"] else "off",
-                               take="return" if back else "test%d" % self.study.tests)
-                self.link.send(*self.speed_lines() + ["play 100"])
+                               mpc="?" if not mp else "on" if mp["on"] else "off", tag=tag)
+                self.link.send(*self.speed_lines() + ["runtag " + tag, "play 100"])  # the tag heads the SD run log
                 r.update(phase="return_play" if back else "play", at=now, run=False)
             elif pr and pr["seen"] >= r["at"] and pr.get("fail"):
                 self.test_abort("the Teensy refused the program (%s)" % pr["fail"])

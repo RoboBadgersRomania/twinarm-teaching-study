@@ -31,6 +31,7 @@ backup = {}           # the gateway's flash gain backup: id -> 4 gains
 rec = {"state": "idle", "no": 0, "take": [], "t0": 0.0, "speed": 1.0}  # the Teensy's recorder, at the 10 Hz tick
 takes = {}            # its SD card: number -> samples ({CAN id: target} every 0.1 s)
 waypoints = []        # the Teensy's waypoint program (w c / w p / w m)
+sim_runlog = [True]   # the Teensy's run log switch (no files here)
 mpc_state = {"models": {}, "on": True}  # the Teensy's replay MPC, state only: the sim's replay ignores it
 SIM_DROP_END = "--drop-end" in sys.argv  # lose every step test's end line, as a lossy WiFi might
 HIDDEN_CAP = {4: 15.0} if "--slow-roll" in sys.argv else {}  # deg/s the driver itself allows, whatever 'v' says
@@ -70,7 +71,7 @@ def move(i, m, dt):
 def command(line):
     global pc
     f = line.split()
-    if rec["state"] == "play" and f and (f[0] in "xhtp" or len(f) > 1 and f[1][:1] in "arsho"):
+    if rec["state"] == "play" and f and (f[0] in ("x", "h", "t", "p") or len(f) > 1 and f[0].isdigit() and f[1][:1] in "arsho"):
         rec["state"] = "idle"  # a manual move takes over from the replay, as on the Teensy
     if line == "rec":
         rec.update(state="rec", no=0, take=[], t0=time.monotonic())
@@ -106,6 +107,11 @@ def command(line):
         else:
             return
         sock.sendto(("W,%d\n" % len(waypoints)).encode(), pc)
+    elif line == "runlog" or line.startswith("runlog "):  # no SD card here: the switch only
+        sim_runlog[0] = f[1] == "on" if len(f) > 1 and f[1] in ("on", "off") else sim_runlog[0]
+        sock.sendto(("U,%s,0\n" % ("on" if sim_runlog[0] else "off")).encode(), pc)
+    elif line.startswith("runtag "):
+        pass
     elif line == "ver":
         sock.sendto(b"V,sim\n", pc)
     elif line == "takes":

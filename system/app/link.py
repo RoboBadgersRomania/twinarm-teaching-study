@@ -15,6 +15,8 @@ Teensy -> PC   T,id,ok,deg,target,amps,tempC,volts,busAmps,mode,fault,jammed   o
                Q,on|off,lead,slowestUs,id:wn:zeta,...   the replay MPC, answer to "mpc ..." (wn 0 = no model)
                Q,test,ok,us   answer to "mpc test"
                W,points | W,made,points,seconds | W,fail,why   answers to the waypoint commands "w c|p|m"
+               U,n,rows,dropped   a replay's run log closed on the SD card (RUNnnnn.CSV)
+               U,on|off,last n    answer to "runlog"
                Z,id,ok,offset   answer to "<id> z": the joint's arm zero set where it is, offset from its driver origin
 gateway -> PC  M,turret,shoulder,elbow,wristPitch,rollPot%,gripClosed,okBits   the master arm 20 times a second:
                joints 0..360 deg (-1 no reading), the wrist-roll pot 0..100 %, the gripper button's state (1 closed)
@@ -75,6 +77,7 @@ class Link:
         self.logf, self.log_t0 = None, 0.0   # session log: every line in (<) and out (>), seconds since connecting
         self.firmware = None                 # the Teensy's build date (answer to "ver")
         self.program = None                  # last W line: the waypoint program on the Teensy
+        self.run, self.runlog = None, None   # last run log closed on the SD card; the run log's switch
 
     def connect(self, host, port=0):
         """A COM port (or /dev/tty...) is the master's gateway on USB; OSError if it cannot be opened."""
@@ -216,6 +219,10 @@ class Link:
                 self.program = {"made": False, "fail": f[2], "seen": t}
             elif f[0] == "W" and len(f) == 2:
                 self.program = {"made": False, "points": int(f[1]), "seen": t}
+            elif f[0] == "U" and len(f) == 3 and f[1] in ("on", "off"):
+                self.runlog = {"on": f[1] == "on", "last": int(f[2]), "seen": t}
+            elif f[0] == "U" and len(f) == 4:
+                self.run = {"no": int(f[1]), "rows": int(f[2]), "dropped": int(f[3]), "seen": t}
             elif f[0] == "V" and len(f) == 2:
                 self.firmware = f[1]
             elif f[0] == "K" and len(f) == 3 and f[1] != "end":
