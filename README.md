@@ -23,3 +23,21 @@ core). App: `pip install -r system/app/requirements.txt`, then `python system/ap
 
 The app's settings, step tests and session logs stay on the machine (see `.gitignore`); study logs contain
 participant codes only, never names.
+
+## scripts/
+
+The analysis, from the raw files to the tests. `pip install -r requirements.txt` (Python 3.14), then from `scripts/`:
+
+| Script | From | To |
+|---|---|---|
+| `parse_study.py` (S2) | `data/raw/study/`: the Study tab's events and programs, session logs, transcribed forms | `data/study/`: trials, conditions, participants |
+| `camera_measure.py` (S3) | ChArUco and board photos (`calibrate`, `measure`, `validate`, `live`) | object positions and placement errors, mm |
+| `latency_video.py` (S4) | a 240 fps video of both arms | master-to-follower latency per move |
+| `energy.py` (S5) | `data/raw/runs/`: the replays' run logs from the SD card | `data/system/`: per run and per cell; regression, tests |
+| `stats.py` (S6) | `data/study/` | `results/`: the study's tests, as planned |
+| `make_synthetic.py` (S1) | nothing | `data/synthetic/`: made-up data in the same formats, with its truth |
+| `selftest.py` | S1 in a temporary folder | S2-S6 run on it and checked against the truth |
+
+Synthetic files are named `SYNTHETIC_…`, carry a `synthetic` column and go to `data/synthetic/`; the scripts refuse to
+mix them with real files. They exist to test the scripts and are never results. Raw and derived data stay out of git
+(see `.gitignore`).

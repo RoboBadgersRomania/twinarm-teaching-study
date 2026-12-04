@@ -33,3 +33,12 @@ system/app/logs/
 
 # Claude Code local settings
 .claude/settings.local.json
+
+# Analysis data: synthetic data is generated (make_synthetic.py), never committed; raw study and system data stay
+# local until it is decided what is published (codes only, never names)
+data/synthetic/
+data/raw/
+*.avi
+data/study/
+data/system/
+results/
