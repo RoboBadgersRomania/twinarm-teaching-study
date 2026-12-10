@@ -88,14 +88,16 @@ def paper_fixtures(d, figs):
     cases = {
         "clean": dict(abstract="A short abstract in plain words.", body="A sentence.", fig="plain.pdf", bib=""),
         "faulty": dict(abstract="The error fell by $40\\%$ to 2 mm.",
-                       body="This was not yet tested; the colour of the board changed the pupil response. "
+                       body="This was not yet tested; the colour of the board changed the zebra response. "
                             "See C:/Users/someone/paper/x.pdf.",
                        fig="SYNTHETIC_fig_system.pdf",
                        bib="@misc{oldB, author = {B. Old}, title = {An old entry}, year = {2019}}\n"),
     }
     expect = {"clean": [], "faulty": ["is from 2019", "never cited", "formulas or symbols", "promise phrasing",
-                                      "British spelling", "Nagoya", "synthetic file in the paper folder",
+                                      "British spelling", "out-of-scope term", "synthetic file in the paper folder",
                                       "PDF text says 'synthetic'", "local path"]}
+    terms = Path(d) / "out_of_scope.txt"          # the test's own list, so the check runs without private/
+    terms.write_text("# test term\nzebra\n", encoding="utf-8")
     for name, c in cases.items():
         paper = Path(d) / ("paper_" + name)
         (paper / "figs").mkdir(parents=True)
@@ -110,7 +112,8 @@ def paper_fixtures(d, figs):
         (paper / "main.tex").write_text(tex, encoding="utf-8")
         (paper / "refs.bib").write_text(FIXTURE_BIB + c["bib"], encoding="utf-8")
         subprocess.run(["latexmk", "-pdf", "-interaction=nonstopmode", "main.tex"], cwd=paper, capture_output=True)
-        r = subprocess.run([sys.executable, os.path.join(HERE, "check_paper.py"), "--paper", str(paper)],
+        r = subprocess.run([sys.executable, os.path.join(HERE, "check_paper.py"), "--paper", str(paper),
+                            "--terms", str(terms)],
                            capture_output=True, text=True, cwd=HERE)
         fails = [ln for ln in r.stdout.splitlines() if ln.startswith("FAIL")]
         if name == "clean":

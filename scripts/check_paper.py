@@ -1,6 +1,6 @@
 """S8: the compiled paper checked against the ICE 2027 rules and this repository's rules (build.py runs it).
 
-    python check_paper.py [--paper DIR]
+    python check_paper.py [--paper DIR] [--terms FILE]
 
 FAIL (the build stops):
   * refs.bib: every entry cited, every citation in refs.bib, every year >= 2022; the bibliography in order of first
@@ -11,7 +11,8 @@ FAIL (the build stops):
   * the abstract without formulas or symbols; the section titles the call asks for;
   * no promise phrasing ("not yet tested", "will be measured", ...) and no placeholder (TODO, ??);
   * American spelling (IEEE);
-  * nothing from the Nagoya study's vocabulary (notes: separare-nagoya);
+  * no term from the out-of-scope list (one regular expression per line in private/out_of_scope.txt, which stays
+    out of git; without that file the check is skipped with a warning);
   * nothing synthetic: no file under the paper folder and no word in the PDF that says synthetic, no path to
     synthetic data, every results CSV with synthetic = 0;
   * no local path (a user's home folder) in main.tex or the PDF; no EXIF block in a raster figure;
@@ -32,8 +33,7 @@ FORBIDDEN = [r"not yet (tested|implemented|measured)", r"\buntested\b", r"\bnot 
              r"future measurements?", r"will be (measured|tested|evaluated|validated)",
              r"remains? to be (measured|tested|validated)"]
 PLACEHOLDERS = [r"\bTODO\b", r"\bFIXME\b", r"\bXXX\b", r"\?\?"]   # case-sensitive
-NAGOYA = [r"nagoya", r"melanopsin", r"\bipRGC", r"\bpupil", r"eye[- ]?track", r"visuo-?motor", r"adaptation rate",
-          r"after-?effects?", r"wash-?out", r"dorsal stream", r"perturbation"]
+TERMS = ROOT / "private" / "out_of_scope.txt"
 BRITISH = [r"\b(colo|behavio|neighbo|favo|hono|labo)urs?", r"\b(cent|met|fib|lit)re[sd]?\b", r"\bcentring\b",
            r"\bgrey\b", r"\baluminium\b", r"\b(analog|catalog|dialog)ue\b", r"\blicences?\b", r"\bmould",
            r"\b(judge|acknowledge)ments?\b", r"\b(model|label|level|signal|travel|cancel)l(ed|ing)\b",
@@ -163,7 +163,16 @@ def check_pdf(rep, pdf):
             rep.fail("the PDF contains a local path: " + hit)
 
 
-def check_text(rep, tex):
+def load_terms(path):
+    """The out-of-scope patterns, one per line ('#' starts a comment); None when the file is missing."""
+    path = Path(path)
+    if not path.exists():
+        return None
+    lines = (ln.split("#", 1)[0].strip() for ln in path.read_text(encoding="utf-8").splitlines())
+    return [ln for ln in lines if ln]
+
+
+def check_text(rep, tex, terms):
     flat = re.sub(r"\s+", " ", tex)
     m = re.search(r"\\begin\{abstract\}(.*?)\\end\{abstract\}", tex, flags=re.S)
     if not m:
@@ -185,10 +194,12 @@ def check_text(rep, tex):
     for pat in PLACEHOLDERS:
         if re.search(pat, flat):
             rep.fail("placeholder left in the text: " + pat)
-    for pat in NAGOYA:
+    if terms is None:
+        rep.warn("no out-of-scope term list (%s), that check was skipped" % TERMS.relative_to(ROOT).as_posix())
+    for pat in terms or []:
         hit = re.search(pat, flat, flags=re.I)
         if hit:
-            rep.fail("Nagoya-study vocabulary (separare-nagoya): '%s'" % hit.group(0))
+            rep.fail("out-of-scope term: '%s'" % hit.group(0))
     british = sorted({x.group(0) for pat in BRITISH for x in re.finditer(pat, flat, flags=re.I)})
     if british:
         rep.fail("British spelling (use American, IEEE): " + ", ".join(british))
@@ -241,6 +252,7 @@ def check_repo(rep):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--paper", default=str(ROOT / "paper"))
+    ap.add_argument("--terms", default=str(TERMS), help="the out-of-scope term list")
     a = ap.parse_args(argv)
     paper = Path(a.paper)
     if not (paper / "main.tex").exists():
@@ -250,7 +262,7 @@ def main(argv=None):
     check_bib(rep, tex, paper)
     check_log(rep, paper)
     check_pdf(rep, paper / "main.pdf")
-    check_text(rep, tex)
+    check_text(rep, tex, load_terms(a.terms))
     check_files(rep, paper, tex)
     check_repo(rep)
     print(("OK" if not rep.errors else "%d problem(s)" % len(rep.errors)) +
