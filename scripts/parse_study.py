@@ -7,7 +7,6 @@ Input folder (default data/raw/study), as the study leaves it:
     tlx.csv           code, cond, mental, physical, temporal, performance, effort, frustration (0-100, steps of 5)
     sus.csv           code, cond, q1..q10 (1-5)
     final.csv         code, preference (J|M|none), discomfort (no|yes)
-    placement.csv     code, cond, layout, trial, test, object, err_mm (camera_measure.py)
 The paper forms are transcribed into these by code; free-text answers are not transcribed.
 
 Rules (notes: intrebare-ipoteze, "Planul de analiza"; protocol section 8):
@@ -15,7 +14,8 @@ Rules (notes: intrebare-ipoteze, "Planul de analiza"; protocol section 8):
     is not the participant's) are counted, and a second stop in the same trial excludes the condition;
     T_teach = the t_teach of the success event, or the limit for a timeout (censored at the limit);
     N_corr = deleted points + failed tests; N_wp = points in the program of the last test;
-    e_place = the mean of the objects' errors after the final test; T_cycle = that program's duration at 100 %, from
+    success = the experimenter's call that both cubes sit in their target pockets (the Study tab's success event);
+    T_cycle = the final program's duration at 100 %, from
     its SD run log when one is tagged <code>_<cond>_<layout>_t<trial>_test<k>, else from the waypoint rule's twin;
     per participant and condition: geometric mean of T_teach over the trials, means of the rest;
     learning: T1/T3 and the slope of log T_teach over the trials;
@@ -56,7 +56,7 @@ def attempts(path):
     return out
 
 
-def trial_row(a, programs, placement, run_cycle):
+def trial_row(a, programs, run_cycle):
     ev = a["events"]
     names = [e["event"] for e in ev]
     last = ev[-1]
@@ -77,10 +77,6 @@ def trial_row(a, programs, placement, run_cycle):
     row["n_wp"] = int(starts[-1]["points"]) if a["outcome"] == "success" and starts else int(last["points"])
     pause = [common.num(e["t_log_s"]) for e in ev if e["event"] in ("pause", "resume")]
     row["pause_s"] = sum(b - p for p, b in zip(pause[0::2], pause[1::2]))
-    key = (a["code"], a["cond"], a["layout"], str(a["trial"]))
-    errs = [common.num(p["err_mm"]) for p in placement.get(key, [])
-            if not p.get("test") or int(p["test"]) == final_test]
-    row["e_place_mm"] = float(np.mean(errs)) if errs and row["success"] else float("nan")
     tag = "%s_%s_%s_t%d_test%d" % (a["code"], a["cond"], a["layout"], a["trial"], final_test)
     if row["success"] and tag in run_cycle:
         row["t_cycle_s"], row["t_cycle_from"] = run_cycle[tag], "sd_run"
@@ -151,16 +147,13 @@ def main():
     if not ev_files:
         raise SystemExit("no events_*.csv in " + a.raw)
     one = lambda n: (common.find(a.raw, n) or [None])[0]
-    side = [one(n) for n in ("demographics.csv", "tlx.csv", "sus.csv", "final.csv", "placement.csv")]
+    side = [one(n) for n in ("demographics.csv", "tlx.csv", "sus.csv", "final.csv")]
     logs = common.find(os.path.join(a.raw, "logs"), "*.log")
     run_files = common.find(a.runs, "RUN*.CSV") if a.runs else []
     syn = common.synthetic_of(ev_files + common.find(a.raw, "programs_*.csv") + side + logs + run_files)
     out = a.out or common.default_dirs(syn)["study"]
-    demo_p, tlx_p, sus_p, final_p, place_p = side
+    demo_p, tlx_p, sus_p, final_p = side
 
-    placement = {}
-    for r in common.read_csv(place_p) if place_p else []:
-        placement.setdefault((r["code"], r["cond"], r["layout"], r["trial"]), []).append(r)
     run_cycle = {}
     for f in run_files:
         m = energy.measure(f)
@@ -189,14 +182,14 @@ def main():
                 c["missing"] += 1
                 notes.append("%s %s trial %d: no finished attempt" % (code, cond, trial))
                 continue
-            row = trial_row(done[-1], programs, placement, run_cycle)
+            row = trial_row(done[-1], programs, run_cycle)
             row["n_stops"] = stops
             row["period"] = 1 if cond == first else 2
             row["order"] = order_of[code]
             trials.append(row)
     tkeys = ["code", "cond", "layout", "order", "period", "trial", "outcome", "success", "t_teach_s", "n_corr",
              "n_deleted", "n_failed_tests", "n_tests", "n_test_errors", "n_stops", "n_wp", "final_test", "pause_s",
-             "e_place_mm", "t_cycle_s", "t_cycle_from", "n_jog_switches"]
+             "t_cycle_s", "t_cycle_from", "n_jog_switches"]
     common.write_csv(common.out_path(out, "trials.csv", syn), trials, tkeys, syn)
 
     tlx = {(r["code"], r["cond"]): r for r in common.read_csv(tlx_p)} if tlx_p else {}
@@ -214,8 +207,6 @@ def main():
              "success_t1": next((t["success"] for t in ts if t["trial"] == 1), ""),
              "n_corr_mean": float(np.mean([t["n_corr"] for t in ts])) if ts else float("nan"),
              "n_wp_mean": float(np.mean([t["n_wp"] for t in ts])) if ts else float("nan"),
-             "e_place_mm": float(np.nanmean([t["e_place_mm"] for t in ts]))
-             if any(t["e_place_mm"] == t["e_place_mm"] for t in ts) else float("nan"),
              "t_cycle_s": float(np.nanmean([t.get("t_cycle_s", float("nan")) for t in ts]))
              if any(t.get("t_cycle_s", float("nan")) == t.get("t_cycle_s", float("nan")) for t in ts)
              else float("nan")}
@@ -236,7 +227,7 @@ def main():
         crow.append(r)
     ckeys = ["code", "cond", "layout", "order", "period", "n_trials", "excluded", "exclude_reason", "t_teach_geo_s",
              "t1_s", "t2_s", "t3_s", "learn_ratio", "learn_slope", "success_rate", "success_t1", "n_corr_mean",
-             "n_wp_mean", "e_place_mm", "t_cycle_s", "rtlx", "tlx_mental", "tlx_physical", "tlx_temporal",
+             "n_wp_mean", "t_cycle_s", "rtlx", "tlx_mental", "tlx_physical", "tlx_temporal",
              "tlx_performance", "tlx_effort", "tlx_frustration", "sus"]
     common.write_csv(common.out_path(out, "conditions.csv", syn), crow, ckeys, syn)
 
@@ -244,7 +235,7 @@ def main():
     final = {r["code"]: r for r in common.read_csv(final_p)} if final_p else {}
     rtt = rtt_by_code(logs)
     prow = []
-    wide = ["t_teach_geo_s", "learn_ratio", "learn_slope", "success_rate", "n_corr_mean", "e_place_mm", "rtlx", "sus"]
+    wide = ["t_teach_geo_s", "learn_ratio", "learn_slope", "success_rate", "n_corr_mean", "rtlx", "sus"]
     for code in sorted(order_of):
         d = demo.get(code, {})
         r = {"code": code, "sex": d.get("sex", ""),

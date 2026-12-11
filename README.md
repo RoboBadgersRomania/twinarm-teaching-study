@@ -31,7 +31,6 @@ The analysis, from the raw files to the tests. `pip install -r requirements.txt`
 | Script | From | To |
 |---|---|---|
 | `parse_study.py` (S2) | `data/raw/study/`: the Study tab's events and programs, session logs, transcribed forms | `data/study/`: trials, conditions, participants |
-| `camera_measure.py` (S3) | ChArUco and board photos (`calibrate`, `measure`, `validate`, `live`) | object positions and placement errors, mm |
 | `latency_video.py` (S4) | a 240 fps video of both arms | master-to-follower latency per move |
 | `energy.py` (S5) | `data/raw/runs/`: the replays' run logs from the SD card | `data/system/`: per run and per cell; regression, tests |
 | `stats.py` (S6) | `data/study/` | `results/`: the study's tests, as planned |

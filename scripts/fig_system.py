@@ -2,9 +2,9 @@
 
     fig_system.pdf  (text width)
       (a) energy of a cycle against its duration, one point per run, and the fitted line E = a + b T (E1)
-      (b) the trade-off per (speed, MPC) cell: median energy against median placement error (or tracking error when
-          there are no placement photos); cells on the Pareto front (time, energy, error) filled, the others open;
-          the tolerance T as a line when it was given to energy.py
+      (b) the trade-off per (speed, MPC) cell: median energy against median tracking error; cells on the Pareto
+          front (time, energy, error) filled, the others open; a cross on the cells where some run did not place
+          both cubes in their pockets (when energy.py had the experimenter's notes)
       (c) tracking error against replay speed, MPC on and off: median and IQR (E2)
 
     python fig_system.py [--synthetic]
@@ -64,8 +64,10 @@ def main(argv=None):
     style.panel(ax1, "a", "Energy and cycle time")
 
     # (b) energy against error, per cell
-    err = res.get("pareto", {}).get("error_measure", "track_rms_deg_med")
-    err_label = "Median placement error (mm)" if err == "e_place_mm_med" else "Median tracking error RMS (deg)"
+    err = "track_rms_deg_med"
+    err_label = "Median tracking error RMS (deg)"
+    missed = {(float(c["speed"]), c["mpc"]) for c in res.get("placed_all", {}).get("rate_by_cell", [])
+              if c["rate"] is not None and c["rate"] < 1}
     front = {(float(c["speed"]), c["mpc"]) for c in res.get("pareto", {}).get("cells", [])}
     for m, (label, color, marker) in MPC.items():
         cs = sorted([c for c in cells if c["mpc"] == m], key=lambda c: common.num(c["speed"]))
@@ -76,14 +78,11 @@ def main(argv=None):
             on = (common.num(c["speed"]), m) in front
             ax2.scatter(xe, ye, s=26, marker=marker, facecolor=color if on else "white", edgecolor=color, lw=1.0,
                         zorder=3, label=label if c is cs[0] else None)
+            if (common.num(c["speed"]), m) in missed:
+                ax2.scatter(xe, ye, s=60, marker="x", color=INK, lw=0.8, zorder=4)
             ax2.annotate("%g%%" % common.num(c["speed"]), (xe, ye), xytext=(-4, -9) if m == "on" else (5, 2),
                          ha="right" if m == "on" else "left",
                          textcoords="offset points", fontsize=6, color=INK2)
-    tol = res.get("tolerance")
-    if tol and err == "e_place_mm_med":
-        ax2.axhline(tol["T_mm"], color=INK2, lw=0.7, ls=":")
-        ax2.annotate("tolerance %g mm" % tol["T_mm"], (1, tol["T_mm"]), xycoords=("axes fraction", "data"),
-                     xytext=(-2, 2), textcoords="offset points", ha="right", va="bottom", fontsize=6, color=INK2)
     ax2.set_xlabel("Median energy per cycle (J)")
     ax2.set_ylabel(err_label)
     ax2.legend(loc="center right", handletextpad=0.3, markerscale=0.7, title="filled: on the Pareto front", title_fontsize=6)
@@ -116,7 +115,8 @@ def main(argv=None):
     for ax in (ax1, ax2, ax3):
         ax.grid(True)
         ax.set_axisbelow(True)
-    fig.text(0.995, -0.02, "%d runs in %d cells; (c): median and IQR" % (len(runs), len(cells)), ha="right",
+    note = "; (b) cross: a cube missed its pocket in some run" if missed else ""
+    fig.text(0.995, -0.02, "%d runs in %d cells%s; (c): median and IQR" % (len(runs), len(cells), note), ha="right",
              va="top", fontsize=6.5, color=INK)
     fig.tight_layout(w_pad=1.0)
     return [style.save(fig, "fig_system.pdf", syn, "fig_system.py", figs)]

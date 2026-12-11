@@ -8,14 +8,15 @@ Per run (state p = the take itself):
     i_peak_A      the largest sum of the four drivers' currents in a take row
     track_rms_deg RMS over the take rows and the four joints of (measured - reference); track_max_deg its largest |.|
     v_max_dps     each joint's largest measured speed (to see that no joint ran at its speed limit)
-Runs tagged warm* are warm-up and left out; hold_* runs give the holding power of a pose (holding.csv). With
---placement (camera_measure.py output by tag) the placement error joins each run; with --supply the supply's ammeter
-readings (tag, supply_A) are compared with the drivers' summed current of the same run.
+    placed        1 if every cube sat in its pocket after the run, from the experimenter's notes (--placed: tag,
+                  object, in_pocket 0/1); empty without notes
+Runs tagged warm* are warm-up and left out; hold_* runs give the holding power of a pose (holding.csv). With --supply
+the supply's ammeter readings (tag, supply_A) are compared with the drivers' summed current of the same run.
 
 Analysis (notes: protocol-sistem section 2, hypotheses E1-E3): median and IQR per (speed, MPC) cell; least squares
 E = a + b T over all cell runs with 95 % CIs; Mann-Whitney MPC on vs off on tracking error at each speed, Holm;
-Spearman speed vs peak current; the Pareto front of the cells on (cycle time, energy, error); with --tolerance, the
-cells whose median placement error is within it and the one among them with the least energy.
+Spearman speed vs peak current; the Pareto front of the cells on (cycle time, energy, tracking error); with the
+placement notes, the cells where every run placed both cubes and the one among them with the least energy.
 """
 import argparse
 import os
@@ -137,32 +138,33 @@ def pareto(points):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--runs", default=os.path.join(common.ROOT, "data", "raw", "runs"))
-    ap.add_argument("--placement", help="camera_measure.py output for the runs (tag, object, err_mm)")
+    ap.add_argument("--placed", help="the experimenter's notes per run: tag, object, in_pocket (0/1)")
     ap.add_argument("--supply", help="supply ammeter readings: tag, supply_A")
-    ap.add_argument("--tolerance", type=float, help="placement tolerance T, mm (fixed before the pilot)")
     ap.add_argument("--out")
     ap.add_argument("--results")
     a = ap.parse_args()
     files = common.find(a.runs, "RUN*.CSV")
     if not files:
         raise SystemExit("no RUN*.CSV in " + a.runs)
-    if a.placement is None:
-        a.placement = (common.find(a.runs, "placement_runs.csv") or [None])[0]
+    if a.placed is None:
+        a.placed = (common.find(a.runs, "placed_runs.csv") or [None])[0]
     if a.supply is None:
         a.supply = (common.find(a.runs, "supply_check.csv") or [None])[0]
-    syn = common.synthetic_of(files + [a.placement, a.supply])
+    syn = common.synthetic_of(files + [a.placed, a.supply])
     dirs = common.default_dirs(syn)
     out, res = a.out or dirs["system"], a.results or dirs["results"]
 
     runs = [measure(f) for f in files]
-    if a.placement:
+    if a.placed:
         by = {}
-        for row in common.read_csv(a.placement):
-            by.setdefault(row["tag"], []).append(common.num(row["err_mm"]))
+        for row in common.read_csv(a.placed):
+            if row["in_pocket"] not in ("0", "1"):
+                raise SystemExit("%s: in_pocket must be 0 or 1 (tag %s)" % (a.placed, row["tag"]))
+            by.setdefault(row["tag"], []).append(row["in_pocket"] == "1")
         for r in runs:
-            r["e_place_mm"] = float(np.mean(by[r["tag"]])) if r["tag"] in by else float("nan")
+            r["placed"] = int(all(by[r["tag"]])) if r["tag"] in by else float("nan")
     keys = ["file", "run", "tag", "speed", "mpc", "take_s", "rows", "complete", "t_cycle_s", "e_cycle_J", "e_total_J",
-            "e_end_J", "p_mean_W", "i_peak_A", "i_mean_A", "track_rms_deg", "track_max_deg", "e_place_mm",
+            "e_end_J", "p_mean_W", "i_peak_A", "i_mean_A", "track_rms_deg", "track_max_deg", "placed",
             "dropped", "status_misses", "max_gap_us", "slowest_tick_us"] + \
            ["track_rms_j%d" % j for j in J] + ["v_max_j%d_dps" % j for j in J]
     common.write_csv(common.out_path(out, "runs.csv", syn), runs, keys, syn)
@@ -171,15 +173,19 @@ def main():
     cells = {}
     for r in cell_runs:
         cells.setdefault((r["speed"], r["mpc"]), []).append(r)
-    measures = ["t_cycle_s", "e_cycle_J", "p_mean_W", "i_peak_A", "track_rms_deg", "e_place_mm"]
+    measures = ["t_cycle_s", "e_cycle_J", "p_mean_W", "i_peak_A", "track_rms_deg"]
     cell_rows = []
     for (s, m), rs in sorted(cells.items()):
         row = {"speed": s, "mpc": m, "n": len(rs)}
         for k in measures:
             med, q1, q3, n = iqr([x.get(k, float("nan")) for x in rs])
             row.update({k + "_med": med, k + "_q1": q1, k + "_q3": q3})
+        noted = [x["placed"] for x in rs if x.get("placed", float("nan")) == x.get("placed")]
+        row["placed_rate"] = float(np.mean(noted)) if noted else float("nan")
+        row["placed_n"] = len(noted)
         cell_rows.append(row)
-    ckeys = ["speed", "mpc", "n"] + [k + s for k in measures for s in ("_med", "_q1", "_q3")]
+    ckeys = ["speed", "mpc", "n"] + [k + s for k in measures for s in ("_med", "_q1", "_q3")] + \
+        ["placed_rate", "placed_n"]
     common.write_csv(common.out_path(out, "cells.csv", syn), cell_rows, ckeys, syn)
 
     result = {"runs": len(runs), "cell_runs": len(cell_runs), "warmup": sum(r["tag"].startswith("warm") for r in runs),
@@ -215,19 +221,19 @@ def main():
     if len(cell_runs) > 2:
         rho = stats.spearmanr([r["speed"] for r in cell_runs], [r["i_peak_A"] for r in cell_runs])
         result["E3_speed_vs_peak_current"] = {"rho": float(rho.statistic), "p": float(rho.pvalue)}
-    # Pareto front of the cells and the tolerance
-    err_key = "e_place_mm_med" if all(c["e_place_mm_med"] == c["e_place_mm_med"] for c in cell_rows) \
-        else "track_rms_deg_med"
-    pts = np.array([[c["t_cycle_s_med"], c["e_cycle_J_med"], c[err_key]] for c in cell_rows])
+    # Pareto front of the cells, and the cells where every run placed both cubes
+    pts = np.array([[c["t_cycle_s_med"], c["e_cycle_J_med"], c["track_rms_deg_med"]] for c in cell_rows])
     front = pareto(pts) if len(pts) else []
-    result["pareto"] = {"error_measure": err_key, "cells": [{"speed": cell_rows[i]["speed"],
-                                                             "mpc": cell_rows[i]["mpc"]} for i in front]}
-    if a.tolerance is not None and err_key == "e_place_mm_med":
-        ok = [c for c in cell_rows if c["e_place_mm_med"] <= a.tolerance]
+    result["pareto"] = {"error_measure": "track_rms_deg_med", "cells": [{"speed": cell_rows[i]["speed"],
+                                                                         "mpc": cell_rows[i]["mpc"]} for i in front]}
+    if a.placed:
+        ok = [c for c in cell_rows if c["placed_n"] == c["n"] and c["placed_rate"] == 1.0]
         best = min(ok, key=lambda c: c["e_cycle_J_med"]) if ok else None
-        result["tolerance"] = {"T_mm": a.tolerance, "within": [{"speed": c["speed"], "mpc": c["mpc"]} for c in ok],
-                               "least_energy": {"speed": best["speed"], "mpc": best["mpc"],
-                                                "e_cycle_J_med": best["e_cycle_J_med"]} if best else None}
+        result["placed_all"] = {"cells": [{"speed": c["speed"], "mpc": c["mpc"]} for c in ok],
+                                "rate_by_cell": [{"speed": c["speed"], "mpc": c["mpc"], "rate": c["placed_rate"],
+                                                  "n": c["placed_n"]} for c in cell_rows],
+                                "least_energy": {"speed": best["speed"], "mpc": best["mpc"],
+                                                 "e_cycle_J_med": best["e_cycle_J_med"]} if best else None}
     # holding power
     hold = [r for r in runs if r["tag"].startswith("hold_") and "p_mean_W" in r]
     hold_rows = [{"tag": r["tag"], "p_mean_W": r["p_mean_W"], "i_mean_A": r["i_mean_A"],

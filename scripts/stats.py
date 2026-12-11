@@ -1,12 +1,12 @@
 """S6: the study's tests, as fixed before the data (notes: intrebare-ipoteze, "Planul de analiza").
 
 Input: conditions.csv and participants.csv from parse_study.py. Differences are always J - M (jog minus master), so
-a positive difference means the master did better on time, corrections and workload, and worse on SUS and placement.
+a positive difference means the master did better on time, corrections and workload, and worse on SUS.
 
     H1     T_teach (geometric mean over the trials): Wilcoxon signed-rank, two-sided; matched-pairs rank-biserial r;
            Hodges-Lehmann median difference with a 95 % bootstrap CI (percentile, 10 000 resamples, fixed seed)
-    H2-H4  N_corr, RTLX, SUS, e_place: the same, Holm over the four; H4 also gives the CI of (M - J) for e_place
-           against the margin delta (--delta, fixed after the pilot): non-inferior if the CI's upper end is < delta
+    H2-H3  N_corr, RTLX, SUS: the same, Holm over the three (H4, the placement error, was dropped on 2026-12-12: the
+           board's pockets centre the cube, so success is yes/no and judged by the experimenter)
     success  McNemar exact on trial 1 (binomial on the discordant pairs); success rates per condition
     H5     Friedman over the trials within each condition; Wilcoxon on (T1 - T3) between the conditions
     order  Mann-Whitney on log(T_J) - log(T_M) between the orders JM and MJ; if p < .05, the first period alone,
@@ -95,7 +95,6 @@ def load_pairs(folder):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--study", default=os.path.join(common.ROOT, "data", "study"))
-    ap.add_argument("--delta", type=float, help="non-inferiority margin for e_place, mm (fixed after the pilot)")
     ap.add_argument("--results")
     a = ap.parse_args()
     pairs, excluded, syn = load_pairs(a.study)
@@ -111,7 +110,7 @@ def main():
 
     # descriptives
     measures = ["t_teach_geo_s", "t1_s", "t2_s", "t3_s", "learn_ratio", "learn_slope", "success_rate", "n_corr_mean",
-                "n_wp_mean", "e_place_mm", "t_cycle_s", "rtlx", "tlx_mental", "tlx_physical", "tlx_temporal",
+                "n_wp_mean", "t_cycle_s", "rtlx", "tlx_mental", "tlx_physical", "tlx_temporal",
                 "tlx_performance", "tlx_effort", "tlx_frustration", "sus"]
     desc = []
     for k in measures:
@@ -122,21 +121,14 @@ def main():
     # H1
     j, m = complete("t_teach_geo_s")
     out["H1_t_teach"] = paired(j, m, rng)
-    # H2-H4 with Holm
+    # H2-H3 with Holm
     sec = {}
-    for name_, k in (("H2_n_corr", "n_corr_mean"), ("H3_rtlx", "rtlx"), ("H3_sus", "sus"), ("H4_e_place", "e_place_mm")):
+    for name_, k in (("H2_n_corr", "n_corr_mean"), ("H3_rtlx", "rtlx"), ("H3_sus", "sus")):
         j, m = complete(k)
         sec[name_] = paired(j, m, rng) if len(j) >= 2 else {"n": int(len(j)), "p": float("nan")}
     names = [n_ for n_ in sec if sec[n_]["p"] == sec[n_]["p"]]
     for n_, p in zip(names, holm([sec[n_]["p"] for n_ in names])):
         sec[n_]["p_holm"] = p
-    j, m = complete("e_place_mm")
-    if len(j) >= 2:
-        ci = boot_ci(m - j, hodges_lehmann, rng)
-        sec["H4_e_place"]["hl_M_minus_J"] = hodges_lehmann(m - j)
-        sec["H4_e_place"]["ci95_M_minus_J"] = ci
-        sec["H4_e_place"]["delta_mm"] = a.delta
-        sec["H4_e_place"]["non_inferior"] = (ci[1] < a.delta) if a.delta is not None else "delta not fixed"
     out.update(sec)
     # success: McNemar exact on trial 1
     s = [(p["J"]["success_t1"], p["M"]["success_t1"]) for p in pairs if p["J"]["success_t1"] and p["M"]["success_t1"]]
@@ -180,7 +172,7 @@ def main():
     out["robustness_mixed_model"] = "optional, not run here (needs statsmodels)"
     path = common.write_json(common.out_path(res, "study_stats.json", syn), out, syn)
     rows = [{"test": k, **{x: v for x, v in out[k].items() if not isinstance(v, (list, dict))}}
-            for k in ("H1_t_teach", "H2_n_corr", "H3_rtlx", "H3_sus", "H4_e_place") if k in out]
+            for k in ("H1_t_teach", "H2_n_corr", "H3_rtlx", "H3_sus") if k in out]
     common.write_csv(common.out_path(res, "study_tests.csv", syn), rows,
                      ["test", "n", "median_J", "median_M", "hl_diff_J_minus_M", "rank_biserial_r", "W", "p", "p_holm"],
                      syn)

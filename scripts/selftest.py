@@ -136,22 +136,6 @@ def main():
         run("make_synthetic.py", "--out", d)
         syn = lambda n: os.path.join(d, "SYNTHETIC_" + n)
 
-        # S3 first: the study's placement can come from it
-        cam = os.path.join(raw, "camera")
-        run("camera_measure.py", "calibrate", "--images", os.path.join(cam, "calib"), "--out", p("SYNTHETIC_cam.json"))
-        run("camera_measure.py", "measure", "--board", os.path.join(cam, "SYNTHETIC_board.json"), "--camera",
-            p("SYNTHETIC_cam.json"), "--images", os.path.join(cam, "study"), "--out", p("SYNTHETIC_place.csv"))
-        run("camera_measure.py", "validate", "--board", os.path.join(cam, "SYNTHETIC_board.json"), "--camera",
-            p("SYNTHETIC_cam.json"), "--images", os.path.join(cam, "grid"), "--truth", os.path.join(cam, "SYNTHETIC_grid_truth.csv"),
-            "--out", p("SYNTHETIC_val.json"))
-        m = pd.read_csv(p("SYNTHETIC_place.csv")).merge(pd.read_csv(syn("truth_camera.csv")), on=["tag", "object"],
-                                                        suffixes=("", "_true"))
-        e = (m.err_mm - m.err_mm_true).abs().max()
-        check("S3 placement error vs truth < 1 mm", len(m) == 12 and e < 1.0, "(%d objects, max %.3f mm)" % (len(m), e))
-        v = json.load(open(p("SYNTHETIC_val.json")))
-        check("S3 validation grid max error < 1 mm", v["n"] == 30 and v["err_max_mm"] < 1.0,
-              "(n %d, max %.3f mm)" % (v["n"], v["err_max_mm"]))
-
         # S4
         vid = os.path.join(raw, "video")
         run("latency_video.py", "--video", os.path.join(vid, "SYNTHETIC_latency.avi"), "--rois",
@@ -171,7 +155,6 @@ def main():
         check("S2 T_teach exact", (m.t_teach - m.t_teach_s).abs().max() < 0.006)
         for k in ("success", "n_corr", "n_wp", "period"):
             check("S2 %s exact" % k, bool((m[k + "_true"] == m[k]).all()))
-        check("S2 e_place", np.nanmax((m.e_place - m.e_place_mm).abs()) < 0.001)
         stopped = t[t.n_stops > 0]
         check("S2 a stopped attempt is repeated, not counted", len(stopped) == 1 and stopped.outcome.iloc[0] == "success")
         part = pd.read_csv(p("study", "SYNTHETIC_participants.csv"))
@@ -179,19 +162,18 @@ def main():
             part.rtt_p50_ms.min(), part.rtt_p50_ms.max()))
 
         # S6
-        run("stats.py", "--study", p("study"), "--results", res, "--delta", "1.0")
+        run("stats.py", "--study", p("study"), "--results", res)
         s = json.load(open(os.path.join(res, "SYNTHETIC_study_stats.json")))
         check("S6 24 pairs", s["n_pairs"] == 24)
         check("S6 H1 finds the made-up effect", s["H1_t_teach"]["p"] < 0.05 and s["H1_t_teach"]["hl_diff_J_minus_M"] > 0)
         ci = s["H1_t_teach"]["hl_ci95"]
         check("S6 H1 CI holds the estimate", ci[0] <= s["H1_t_teach"]["hl_diff_J_minus_M"] <= ci[1])
-        check("S6 Holm p >= raw p", all(s[k]["p_holm"] >= s[k]["p"] for k in ("H2_n_corr", "H3_rtlx", "H3_sus",
-                                                                                "H4_e_place")))
+        check("S6 Holm p >= raw p", all(s[k]["p_holm"] >= s[k]["p"] for k in ("H2_n_corr", "H3_rtlx", "H3_sus")))
+        check("S6 no H4", "H4_e_place" not in s)
         check("S6 no order effect was made, none found", s["order_effect"]["p"] > 0.05)
 
         # S5
-        run("energy.py", "--runs", os.path.join(raw, "runs"), "--out", p("system"), "--results", res,
-            "--tolerance", "2.5")
+        run("energy.py", "--runs", os.path.join(raw, "runs"), "--out", p("system"), "--results", res)
         r = json.load(open(os.path.join(res, "SYNTHETIC_system_stats.json")))
         truth = json.load(open(syn("truth_system.json")))
         check("S5 85 runs + 3 hold, 80 in cells", r["runs"] == 88 and r["cell_runs"] == 80 and r["warmup"] == 5)
@@ -202,6 +184,16 @@ def main():
             b, truth["p_hold_W"]))
         check("S5 MPC on tracks better at every speed", all(x["median_on"] < x["median_off"] and x["p_holm"] < 0.05
                                                             for x in r["E2_mpc_tracking"]))
+        cells_true = {}
+        for x in truth["runs"]:
+            if not x["tag"].startswith("warm"):
+                cells_true.setdefault((x["speed"], x["mpc"]), []).append(x["placed"])
+        rate = {(c["speed"], c["mpc"]): c["rate"] for c in r["placed_all"]["rate_by_cell"]}
+        check("S5 placed rate per cell matches the notes", all(abs(rate[k] - np.mean(v)) < 1e-9
+                                                               for k, v in cells_true.items()))
+        all_true = sorted(k for k, v in cells_true.items() if all(v))
+        all_got = sorted((c["speed"], c["mpc"]) for c in r["placed_all"]["cells"])
+        check("S5 cells where every run placed", all_got == all_true and 0 < len(all_got) < 8, str(all_got))
         sc = r["supply_check"]
         check("S5 supply check sees the supply reading high", sc["mean_diff_A"] > 0)
 
